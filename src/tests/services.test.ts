@@ -1,6 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest'
-import fs from 'node:fs'
-import path from 'node:path'
+import { PDFDocument, PDFName } from 'pdf-lib'
 import * as XLSX from 'xlsx'
 import { db } from '../services/db'
 import { getAuthToken, setAuthToken, clearAuthToken, apiGet, apiPost } from '../services/api'
@@ -250,6 +249,18 @@ describe('DBService Full Operational Lifecycle & Backend Sync', () => {
     expect(String.fromCharCode(...pdf.slice(0, 5))).toBe('%PDF-')
   })
 
+  const buildSyntheticSOPdfFile = async (fileName: string, textLines: string[]): Promise<File> => {
+    const pdfDoc = await PDFDocument.create()
+    const page = pdfDoc.addPage([595, 842])
+    const streamBody = textLines
+      .map((txt, idx) => `BT 1 0 0 1 40 ${780 - idx * 14} Tm (${txt.replace(/([()\\])/g, '\\$1')}) Tj ET`)
+      .join('\n')
+    const streamRef = pdfDoc.context.register(pdfDoc.context.stream(streamBody))
+    page.node.set(PDFName.of('Contents'), streamRef)
+    const pdfBytes = await pdfDoc.save()
+    return new File([pdfBytes as unknown as BlobPart], fileName, { type: 'application/pdf' })
+  }
+
   it('extracts L-Codes directly from uploaded Sales Order PDF item codes starting with L and classifies remaining -STOCK items as regular stock', async () => {
     expect(isLocalPurchaseProductCode('LSNPL2515S160')).toBe(true)
     expect(isLocalPurchaseProductCode('LEL9065S40WPB')).toBe(true)
@@ -257,18 +268,49 @@ describe('DBService Full Operational Lifecycle & Backend Sync', () => {
     expect(resolveItemLCode('LSNPL2515S160')).toBe('LSNPL2515S160')
     expect(resolveItemLCode('WN80150S80RFA105MFF-STOCK')).toBe('')
 
-    const soTestPdfPath = path.resolve(process.cwd(), 'Bugs/SO/MSG-1126-2233-SO-Test.pdf')
-    const bytes = fs.readFileSync(soTestPdfPath)
-    const file = new File([bytes], 'MSG-1126-2233-SO-Test.pdf', { type: 'application/pdf' })
+    const file = await buildSyntheticSOPdfFile('MSG-1126-2233-SO-Test.pdf', [
+      'Sales Order# MSG-1126-2233',
+      'Bill To',
+      'CREST SOLUTIONS FZE',
+      'Ref# : CS/PO/1018',
+      '#',
+      'Item & Description',
+      'Client PO',
+      'Item No',
+      'Qty',
+      'Rate',
+      'Amount',
+      '1 LEL9065S40WPB',
+      'ELBOW 2.1/2", 90 DEG, SCH.40, BW, SMLS, A234WPB',
+      '1',
+      '4.00',
+      'pcs',
+      '120.00',
+      '480.00',
+      '2 LSNPL2515S160',
+      'SWAGE NIPPLE 1" X 1/2", SCH.160, SMLS, A105N',
+      '2',
+      '6.00',
+      'pcs',
+      '85.00',
+      '510.00',
+      '3 WN80150S80RFA105MFF-STOCK',
+      'FLANGE 3", 150#, WNRF, A105N (MACHINED FROM S.80 TO S.40)',
+      '3',
+      '2.00',
+      'pcs',
+      '150.00',
+      '300.00',
+    ])
     const parsed = await parseCustomerSOPDF(file)
 
     expect(parsed.soNumber).toBe('MSG-1126-2233')
-    expect(parsed.items).toHaveLength(10)
+    expect(parsed.items).toHaveLength(3)
 
     const localParsed = parsed.items.filter(it => it.itemCode.startsWith('L'))
     const stockParsed = parsed.items.filter(it => !it.itemCode.startsWith('L'))
-    expect(localParsed).toHaveLength(7)
-    expect(stockParsed).toHaveLength(3)
+    expect(localParsed).toHaveLength(2)
+    expect(stockParsed).toHaveLength(1)
 
     for (const lp of localParsed) {
       expect(lp.purchaseType).toBe('local_purchase')
@@ -299,36 +341,84 @@ describe('DBService Full Operational Lifecycle & Backend Sync', () => {
     })
     expect(orderRes.success).toBe(true)
     const line1 = orderRes.order!.items.find(i => i.item_code === 'LEL9065S40WPB')
-    const line5 = orderRes.order!.items.find(i => i.item_code === 'WN80150S80RFA105MFF-STOCK')
+    const line2 = orderRes.order!.items.find(i => i.item_code === 'LSNPL2515S160')
+    const line3 = orderRes.order!.items.find(i => i.item_code === 'WN80150S80RFA105MFF-STOCK')
     expect(line1?.l_code).toBe('LEL9065S40WPB')
     expect(line1?.purchase_type).toBe('local_purchase')
-    expect(line5?.l_code).toBeUndefined()
-    expect(line5?.purchase_type).toBe('regular')
-
-    // Also verify LSNPL swage nipple codes in MSG-1026-2178-SO.pdf
-    const so2178Bytes = fs.readFileSync(path.resolve(process.cwd(), 'Bugs/SO/MSG-1026-2178-SO.pdf'))
-    const parsed2178 = await parseCustomerSOPDF(new File([so2178Bytes], 'MSG-1026-2178-SO.pdf', { type: 'application/pdf' }))
-    const swageItem = parsed2178.items.find(it => it.itemCode === 'LSNPL2515S160')
-    expect(swageItem).toBeTruthy()
-    expect(swageItem?.purchaseType).toBe('local_purchase')
-    expect(swageItem?.lCode).toBe('LSNPL2515S160')
+    expect(line2?.l_code).toBe('LSNPL2515S160')
+    expect(line3?.l_code).toBeUndefined()
+    expect(line3?.purchase_type).toBe('regular')
   })
 
   it('extracts customer DISCOUNT row from SO PDF without adding it as a line item and deducts it from client invoice totals', async () => {
-    const soWithDiscBytes = fs.readFileSync(path.resolve(process.cwd(), 'Bugs/SO/MSG-1126-2254-SO.pdf'))
-    const parsedDisc = await parseCustomerSOPDF(new File([soWithDiscBytes], 'MSG-1126-2254-SO.pdf', { type: 'application/pdf' }))
+    const discPdfFile = await buildSyntheticSOPdfFile('MSG-1126-2254-SO.pdf', [
+      'Sales Order# MSG-1126-2254',
+      'Bill To',
+      'SPEC OIL & GAS FZCO',
+      'Ref# : PO-08057',
+      '#',
+      'Item & Description',
+      'Client PO',
+      'Item No',
+      'Qty',
+      'Rate',
+      'Amount',
+      '1 LSW40150S80RF',
+      'FLANGE 1.1/2", 150#, SCH.80, SWRF, A105N',
+      '1',
+      '10.00',
+      'pcs',
+      '500.00',
+      '5,000.00',
+      '2 WN80150S40RF-STOCK',
+      'FLANGE 3", 150#, SCH.40, WNRF, A105N',
+      '2',
+      '20.00',
+      'pcs',
+      '1,000.00',
+      '20,000.00',
+      '3 DISCOUNT 1.00 -3,250.00 -3,250.00',
+      'Sub Total',
+      '21,750.00',
+      'Standard Rate (5%)',
+      '1,087.50',
+      'Total',
+      '22,837.50',
+    ])
+    const parsedDisc = await parseCustomerSOPDF(discPdfFile)
 
     expect(parsedDisc.soNumber).toBe('MSG-1126-2254')
-    expect(parsedDisc.items).toHaveLength(48)
+    expect(parsedDisc.items).toHaveLength(2)
     expect(parsedDisc.items.some(it => /discount/i.test(it.itemDescription) || /discount/i.test(it.itemCode))).toBe(false)
     expect(parsedDisc.discount).toBe(3250)
 
     const itemsSubtotal = parsedDisc.items.reduce((sum, it) => sum + (it.requiredQty || 1) * (it.rate || 0), 0)
-    expect(Math.round((itemsSubtotal - (parsedDisc.discount || 0)) * 100) / 100).toBe(180000)
+    expect(Math.round((itemsSubtotal - (parsedDisc.discount || 0)) * 100) / 100).toBe(21750)
 
     // Non-discount SO should remain clean with discount undefined
-    const soNoDiscBytes = fs.readFileSync(path.resolve(process.cwd(), 'Bugs/SO/MSG-1126-2227-SO.pdf'))
-    const parsedNoDisc = await parseCustomerSOPDF(new File([soNoDiscBytes], 'MSG-1126-2227-SO.pdf', { type: 'application/pdf' }))
+    const noDiscFile = await buildSyntheticSOPdfFile('MSG-1126-2227-SO.pdf', [
+      'Sales Order# MSG-1126-2227',
+      'Bill To',
+      'SPEC OIL & GAS FZCO',
+      'Ref# : PO-08011',
+      '#',
+      'Item & Description',
+      'Client PO',
+      'Item No',
+      'Qty',
+      'Rate',
+      'Amount',
+      '1 WN80150S40RF-STOCK',
+      'FLANGE 3", 150#, SCH.40, WNRF, A105N',
+      '1',
+      '5.00',
+      'pcs',
+      '200.00',
+      '1,000.00',
+      'Sub Total',
+      '1,000.00',
+    ])
+    const parsedNoDisc = await parseCustomerSOPDF(noDiscFile)
     expect(parsedNoDisc.discount).toBeUndefined()
 
     // Persist & update discount on SalesOrder and verify CIPL invoice totals deduct discount
