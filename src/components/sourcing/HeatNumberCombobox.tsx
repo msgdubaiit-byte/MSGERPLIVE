@@ -11,6 +11,7 @@ import { db } from '../../services/db'
 interface HeatNumberComboboxProps {
   value: string
   description?: string
+  itemCode?: string
   extraLots?: ExtraLotOptionInput[]
   onChange: (heatNumber: string, meta?: { fileName?: string; isBenkan?: boolean; make?: string; countryOfOrigin?: string; stockQty?: number; yom?: number }) => void
   placeholder?: string
@@ -21,6 +22,7 @@ interface HeatNumberComboboxProps {
 export const HeatNumberCombobox: React.FC<HeatNumberComboboxProps> = ({
   value,
   description = '',
+  itemCode = '',
   extraLots = [],
   onChange,
   placeholder = 'Select / type Heat #',
@@ -29,7 +31,7 @@ export const HeatNumberCombobox: React.FC<HeatNumberComboboxProps> = ({
 }) => {
   const [isOpen, setIsOpen] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
-  const [sizeFilterOnly, setSizeFilterOnly] = useState(true)
+  const [showAllVault, setShowAllVault] = useState(false)
   const [options, setOptions] = useState<VaultHeatOption[]>([])
   const [isLoading, setIsLoading] = useState(false)
 
@@ -37,17 +39,17 @@ export const HeatNumberCombobox: React.FC<HeatNumberComboboxProps> = ({
   const dropdownRef = useRef<HTMLDivElement>(null)
   const searchInputRef = useRef<HTMLInputElement>(null)
 
-  const detectedItemSize = useMemo(() => extractNormalizedSize(description), [description])
+  const detectedItemSize = useMemo(() => extractNormalizedSize(description || itemCode), [description, itemCode])
   const extraLotsSignature = useMemo(
-    () => extraLots.map(l => `${l.heat_number}|${l.available_qty ?? l.received_qty ?? ''}|${l.yom ?? ''}`).join(';'),
+    () => extraLots.map(l => `${l.item_code ?? ''}|${l.heat_number}|${l.available_qty ?? l.received_qty ?? ''}|${l.yom ?? ''}`).join(';'),
     [extraLots]
   )
 
-  // Load vault + stock options when description or stock lots change
+  // Load Excel / stock + vault options when item or stock lots change
   useEffect(() => {
     let mounted = true
     setIsLoading(true)
-    getAllVaultHeatOptions(description, extraLots, db.getMTCs())
+    getAllVaultHeatOptions(description, extraLots, db.getMTCs(), itemCode)
       .then(res => {
         if (mounted) {
           setOptions(res)
@@ -63,7 +65,7 @@ export const HeatNumberCombobox: React.FC<HeatNumberComboboxProps> = ({
       mounted = false
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [description, extraLotsSignature])
+  }, [description, itemCode, extraLotsSignature])
 
   // Handle click outside to close dropdown
   useEffect(() => {
@@ -90,15 +92,18 @@ export const HeatNumberCombobox: React.FC<HeatNumberComboboxProps> = ({
     }
   }, [isOpen])
 
-  const sizeMatchedCount = useMemo(
-    () => options.filter(o => o.sizeMatched).length,
+  const excelMatchedOptions = useMemo(
+    () => options.filter(o => o.excelMatched),
     [options]
   )
-  const isSizeFilterActive = sizeFilterOnly && Boolean(detectedItemSize) && sizeMatchedCount > 0
+  const strictItemMatchedOptions = useMemo(
+    () => (extraLots.length > 0 ? excelMatchedOptions : options.filter(o => o.matched || o.sizeMatched)),
+    [extraLots.length, excelMatchedOptions, options]
+  )
 
-  // Filter options based on size filter + search query
+  // By default show ONLY heats mapped in Excel for this item (or strict item-spec matches when no Excel stock is loaded)
   const filteredOptions = useMemo(() => {
-    const base = isSizeFilterActive ? options.filter(o => o.sizeMatched) : options
+    const base = showAllVault ? options : strictItemMatchedOptions
     if (!searchQuery.trim()) return base
     const q = searchQuery.toUpperCase().trim()
     return base.filter(
@@ -108,19 +113,19 @@ export const HeatNumberCombobox: React.FC<HeatNumberComboboxProps> = ({
         opt.label.toUpperCase().includes(q) ||
         (opt.make && opt.make.toUpperCase().includes(q))
     )
-  }, [options, isSizeFilterActive, searchQuery])
+  }, [options, strictItemMatchedOptions, showAllVault, searchQuery])
 
   // Group options for organized display
   const matchedOptions = useMemo(
-    () => filteredOptions.filter(o => o.sizeMatched || o.matched),
+    () => filteredOptions.filter(o => o.excelMatched || o.sizeMatched || o.matched),
     [filteredOptions]
   )
   const benkanOptions = useMemo(
-    () => filteredOptions.filter(o => !o.sizeMatched && !o.matched && o.isBenkan),
+    () => filteredOptions.filter(o => !o.excelMatched && !o.sizeMatched && !o.matched && o.isBenkan),
     [filteredOptions]
   )
   const otherOptions = useMemo(
-    () => filteredOptions.filter(o => !o.sizeMatched && !o.matched && !o.isBenkan),
+    () => filteredOptions.filter(o => !o.excelMatched && !o.sizeMatched && !o.matched && !o.isBenkan),
     [filteredOptions]
   )
 
@@ -238,9 +243,10 @@ export const HeatNumberCombobox: React.FC<HeatNumberComboboxProps> = ({
           onClick={() => {
             setIsOpen(!isOpen)
             setSearchQuery('')
+            setShowAllVault(false)
           }}
           className="absolute right-0.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 rounded transition-colors"
-          title="Select from authentic Heat Numbers (338 MTCs)"
+          title="Select from authentic Heat Numbers (Excel Item Filter)"
         >
           <ChevronDown className={`h-3 w-3 transition-transform ${isOpen ? 'rotate-180 text-red-600' : ''}`} />
         </button>
@@ -275,7 +281,7 @@ export const HeatNumberCombobox: React.FC<HeatNumberComboboxProps> = ({
               <span className="font-bold text-[11px] text-slate-700 flex items-center space-x-1">
                 <span>Select Heat Number</span>
                 <span className="text-[10px] text-slate-500 font-normal">
-                  ({isSizeFilterActive ? `${filteredOptions.length} of ${options.length}` : `${options.length} MTCs`})
+                  ({showAllVault ? `${filteredOptions.length} of ${options.length}` : `${strictItemMatchedOptions.length} Excel match${strictItemMatchedOptions.length === 1 ? '' : 'es'}`})
                 </span>
               </span>
               <button
@@ -287,24 +293,24 @@ export const HeatNumberCombobox: React.FC<HeatNumberComboboxProps> = ({
               </button>
             </div>
 
-            {detectedItemSize && sizeMatchedCount > 0 && (
-              <div className="flex items-center justify-between gap-1 text-[10px]">
-                <span className="inline-flex items-center gap-1 text-blue-700 font-semibold">
-                  <Filter className="h-2.5 w-2.5" />
-                  <span>Item Size: {detectedItemSize}&quot;</span>
-                </span>
+            <div className="flex items-center justify-between gap-1 text-[10px]">
+              <span className="inline-flex items-center gap-1 text-blue-700 font-semibold">
+                <Filter className="h-2.5 w-2.5" />
+                <span>{detectedItemSize ? `Item Size: ${detectedItemSize}" (Excel Item Only)` : 'Excel Item Heats Only'}</span>
+              </span>
+              {options.length > strictItemMatchedOptions.length && (
                 <button
                   type="button"
-                  onClick={() => setSizeFilterOnly(prev => !prev)}
-                  className={`px-1.5 py-0.5 rounded font-semibold border transition-colors cursor-pointer ${isSizeFilterActive
+                  onClick={() => setShowAllVault(prev => !prev)}
+                  className={`px-1.5 py-0.5 rounded font-semibold border transition-colors cursor-pointer ${!showAllVault
                     ? 'bg-blue-50 text-blue-700 border-blue-200 hover:bg-blue-100'
                     : 'bg-white text-slate-600 border-slate-300 hover:bg-slate-100'
                     }`}
                 >
-                  {isSizeFilterActive ? `Show All (${options.length})` : `Filter Size ${detectedItemSize}" (${sizeMatchedCount})`}
+                  {showAllVault ? `Excel Item Only (${strictItemMatchedOptions.length})` : `Browse All Vault (${options.length})`}
                 </button>
-              </div>
-            )}
+              )}
+            </div>
 
             <div className="relative">
               <Search className="h-3 w-3 absolute left-2 top-1/2 -translate-y-1/2 text-slate-400" />
@@ -322,34 +328,40 @@ export const HeatNumberCombobox: React.FC<HeatNumberComboboxProps> = ({
           {/* Options List */}
           <div className="max-h-64 overflow-y-auto divide-y divide-slate-100 divide-opacity-60">
             {isLoading && (
-              <div className="p-4 text-center text-slate-400">Loading authentic certificates...</div>
+              <div className="p-4 text-center text-slate-400">Loading item heat numbers...</div>
             )}
 
             {!isLoading && filteredOptions.length === 0 && (
-              <div className="p-4 text-center text-slate-500">
-                <p>No matching heat numbers found.</p>
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (searchQuery) handleManualChange(searchQuery)
-                    setIsOpen(false)
-                  }}
-                  className="mt-2 text-xs font-bold text-red-600 hover:underline"
-                >
-                  Use &quot;{searchQuery}&quot; as custom heat
-                </button>
+              <div className="p-4 text-center text-slate-500 space-y-1.5">
+                <p>
+                  {!showAllVault && extraLots.length > 0
+                    ? 'No heat number mapped in Excel for this item.'
+                    : 'No matching heat numbers found.'}
+                </p>
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleManualChange(searchQuery)
+                      setIsOpen(false)
+                    }}
+                    className="mt-1 text-xs font-bold text-red-600 hover:underline block mx-auto"
+                  >
+                    Use &quot;{searchQuery}&quot; as custom heat
+                  </button>
+                )}
               </div>
             )}
 
-            {/* Group 1: Matched with item size / description */}
+            {/* Group 1: Matched with Excel / item spec */}
             {matchedOptions.length > 0 && (
               <div className="p-1">
                 <div className="px-2 py-1 text-[10px] font-bold text-emerald-800 uppercase bg-emerald-50 rounded flex items-center space-x-1 mb-1">
                   <Sparkles className="h-3 w-3 text-emerald-600" />
                   <span>
-                    {isSizeFilterActive
-                      ? `Size ${detectedItemSize}" Matches (${matchedOptions.length})`
-                      : 'Recommended for this Item'}
+                    {!showAllVault
+                      ? `Excel Heat Numbers for Item (${matchedOptions.length})`
+                      : 'Matched for this Item'}
                   </span>
                 </div>
                 {matchedOptions.map(opt => renderOptionRow(opt, 'emerald'))}

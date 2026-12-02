@@ -23,17 +23,29 @@ import {
   FileText,
   Package,
   Sparkles,
+  Search,
+  ChevronDown,
+  ChevronRight,
+  ClipboardList,
 } from 'lucide-react'
 import { PDFDocument } from 'pdf-lib'
 import {
   SourcingWorksheetData,
   SourcingLineItem,
+  CreatedPurchaseOrderGroup,
   generateStoresSummaryExcel,
+  generateSupplierPOZip,
+  downloadSingleSupplierPOPdf,
   extractQtyNumber,
   extractTotalQtyNumber,
   isItemAvailableInStock,
+  isLocalPurchaseItem,
   getRemainingPurchaseQty,
   buildLCodeOptions,
+  resolveItemLCode,
+  getDefaultPOPrefix,
+  generateNextPONumber,
+  groupItemsIntoPOOrders,
 } from '../../services/sourcingEngine'
 import {
   stampMTCDocument,
@@ -69,6 +81,7 @@ interface POItemRow {
   id: string
   sl_no: number
   client_po_item_no: string
+  item_code?: string
   description: string
   totalQty: number
   uom: string
@@ -80,8 +93,10 @@ interface POItemRow {
   heat_number: string
   certificate_number: string
   l_code: string
+  isLocal: boolean
   inStock: boolean
   included: boolean
+  vendorName: string
 }
 
 const COMMON_LOCAL_SUPPLIERS = [
@@ -122,22 +137,27 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
   const [currency, setCurrency] = useState<'AED' | 'USD'>(worksheetData.currency === 'USD' ? 'USD' : 'AED')
   const [poNotes, setPoNotes] = useState('All items must be supplied with authentic EN 10204 3.1 Mill Test Certificates.')
 
-  // PO Items state (sticky selection retained across Add More Items & edits)
+  // PO Items state (sticky selection & unsaved pending edits retained across partial PO creations)
   const [poItems, setPoItems] = useState<POItemRow[]>([])
   const [excludedStockCount, setExcludedStockCount] = useState(0)
   const [alreadyOrderedCount, setAlreadyOrderedCount] = useState(0)
   const [isCreatePOModalOpen, setIsCreatePOModalOpen] = useState(false)
   const [isExporting, setIsExporting] = useState(false)
   const stickyCheckedIdsRef = useRef<Set<string> | null>(null)
+  const pendingDraftsRef = useRef<Map<string, Partial<POItemRow>>>(new Map())
   const hasInitializedHeaderRef = useRef(false)
+  const [vendorPOMap, setVendorPOMap] = useState<Record<string, string>>({})
+  const [customVendorRowIds, setCustomVendorRowIds] = useState<Set<string>>(new Set())
 
-  // Supplier-wise Tracking & Rejected Material Management Tabs
+  // Created POs & Supplier-wise Tracking & Rejected Material Management Tabs
   const [activeSubTab, setActiveSubTab] = useState<string>('create_po')
+  const [createdPOSearch, setCreatedPOSearch] = useState('')
+  const [collapsedPOCards, setCollapsedPOCards] = useState<Set<string>>(new Set())
   const [rejectTargetItem, setRejectTargetItem] = useState<SourcingLineItem | null>(null)
   const [rejectionReasonInput, setRejectionReasonInput] = useState('')
   const [selectedRejectedIds, setSelectedRejectedIds] = useState<Set<string>>(new Set())
   const [reorderNewSupplier, setReorderNewSupplier] = useState('PETROTECH ENGINEERING SERVICES')
-  const [reorderNewPO, setReorderNewPO] = useState(() => `LP-REORDER-${new Date().toISOString().substring(2, 4)}${new Date().getMonth() + 1}-01`)
+  const [reorderNewPO, setReorderNewPO] = useState(() => generateNextPONumber(`LP-REORDER-${String(new Date().getFullYear()).slice(-2)}${String(new Date().getMonth() + 1).padStart(2, '0')}-01`, []))
   const [reorderUnitPrice, setReorderUnitPrice] = useState<string>('')
   const [selectedExistingPO, setSelectedExistingPO] = useState<string>('')
 
@@ -156,40 +176,55 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
   const itemFileInputRef = useRef<HTMLInputElement>(null)
   const [targetUploadItemId, setTargetUploadItemId] = useState<string | null>(null)
 
+  const usedPONumbers = Array.from(
+    new Set(
+      worksheetData.items
+        .filter(it => !it.is_rejected && (it.po_created || Boolean((it.supplier_po_number || '').trim())))
+        .map(it => (it.supplier_po_number || '').trim())
+        .filter(Boolean)
+    )
+  )
+
   // Initialize PO Items
   useEffect(() => {
-    let defaultSupp = ''
-    let defaultPO = ''
+    const masterStock = db.getMasterStockView()
+    const activeOrder = db.getOrders().find(
+      o => o.id === db.getActiveOrderId() || (worksheetData.msg_ref && o.so_number === worksheetData.msg_ref)
+    )
+    const activeAllocations = activeOrder?.allocations || []
 
+    let defaultSupp = ''
     for (const it of worksheetData.items) {
-      if (it.supplier_name && it.supplier_name.toUpperCase() !== 'STOCK') {
+      if (!it.po_created && it.supplier_name && it.supplier_name.toUpperCase() !== 'STOCK') {
         defaultSupp = it.supplier_name
-        if (it.supplier_po_number) defaultPO = it.supplier_po_number
         break
       }
     }
 
     if (!hasInitializedHeaderRef.current) {
       const effectiveSupp = defaultSupp || 'AL GHAITH OILFIELD SUPPLIES'
+      const existingUsed = worksheetData.items
+        .filter(it => !it.is_rejected && (it.po_created || Boolean((it.supplier_po_number || '').trim())))
+        .map(it => (it.supplier_po_number || '').trim())
+        .filter(Boolean)
       setSupplierName(effectiveSupp)
-      setSupplierPONumber(defaultPO || `LP-PO-${new Date().toISOString().substring(2, 4)}${new Date().getMonth() + 1}-01`)
+      setSupplierPONumber(generateNextPONumber(getDefaultPOPrefix(), existingUsed))
       hasInitializedHeaderRef.current = true
     }
 
     // Build PO items: ONLY L-Code and Non-Stock items with pending qty > 0 (never show Stock or already-ordered items)
-    const masterStock = db.getMasterStockView()
     let stockSkipped = 0
     let orderedSkipped = 0
     const rows: POItemRow[] = []
 
     worksheetData.items.forEach((it, idx) => {
       const qNum = extractQtyNumber(it.qty)
-      const inStock = isItemAvailableInStock(it, masterStock)
+      const inStock = isItemAvailableInStock(it, masterStock, activeAllocations)
       if (inStock) {
         stockSkipped++
         return
       }
-      const pendingQty = getRemainingPurchaseQty(it, masterStock)
+      const pendingQty = getRemainingPurchaseQty(it, masterStock, activeAllocations)
       if (pendingQty <= 0) {
         orderedSkipped++
         return
@@ -200,25 +235,34 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
         ? prevChecked.has(it.id)
         : (selectedItemIds.size > 0 ? selectedItemIds.has(it.id) : true)
 
-      const unitPrice = Number((it as any).supplier_unit_price ?? it.unit_price ?? 0)
+      const draft = pendingDraftsRef.current.get(it.id)
+      const baseUnitPrice = Number((it as any).supplier_unit_price ?? it.unit_price ?? 0)
+      const isLocal = isLocalPurchaseItem(it) || !inStock
+      const itemSupp = (it.supplier_name || '').trim()
+      const initialVendor = draft?.vendorName !== undefined
+        ? draft.vendorName
+        : (itemSupp && itemSupp.toUpperCase() !== 'STOCK' ? itemSupp : '')
 
       rows.push({
         id: it.id,
         sl_no: it.sl_no || idx + 1,
         client_po_item_no: it.client_po_item_no || `${idx + 1}`,
+        item_code: it.item_code,
         description: it.description,
         totalQty: qNum,
         uom: it.uom || 'PCS',
-        poQty: pendingQty,
-        unitPrice,
-        make: it.make || '',
-        countryOfOrigin: it.country_of_origin || '',
-        remarks: it.remarks || '',
-        heat_number: it.heat_number || '',
-        certificate_number: it.certificate_number || '',
-        l_code: it.l_code || '',
+        poQty: draft?.poQty !== undefined ? Math.min(pendingQty, Math.max(1, draft.poQty)) : pendingQty,
+        unitPrice: draft?.unitPrice !== undefined ? draft.unitPrice : baseUnitPrice,
+        make: draft?.make !== undefined ? draft.make : (it.make || ''),
+        countryOfOrigin: draft?.countryOfOrigin !== undefined ? draft.countryOfOrigin : (it.country_of_origin || ''),
+        remarks: draft?.remarks !== undefined ? draft.remarks : (it.remarks || ''),
+        heat_number: draft?.heat_number !== undefined ? draft.heat_number : (it.heat_number || ''),
+        certificate_number: draft?.certificate_number !== undefined ? draft.certificate_number : (it.certificate_number || ''),
+        l_code: draft?.l_code !== undefined ? draft.l_code : resolveItemLCode(it.item_code, it.l_code),
+        isLocal,
         inStock: false,
         included: isSelected,
+        vendorName: initialVendor,
       })
     })
 
@@ -233,6 +277,71 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
   const includedItems = poItems.filter(r => r.included)
   const totalPOQty = includedItems.reduce((sum, r) => sum + (r.poQty || 0), 0)
   const totalPOAmount = includedItems.reduce((sum, r) => sum + (r.poQty || 0) * (r.unitPrice || 0), 0)
+
+  const getEffectiveVendor = (r: POItemRow): string =>
+    (r.vendorName || supplierName || 'LOCAL PURCHASE').trim() || 'LOCAL PURCHASE'
+
+  interface PendingVendorGroup {
+    vendorKey: string
+    supplierName: string
+    poNumber: string
+    items: POItemRow[]
+    totalQty: number
+    totalAmount: number
+  }
+
+  const vendorGroupsToCreate: PendingVendorGroup[] = (() => {
+    const groupsMap = new Map<string, POItemRow[]>()
+    for (const r of includedItems) {
+      const supp = getEffectiveVendor(r)
+      const key = supp.toUpperCase()
+      if (!groupsMap.has(key)) groupsMap.set(key, [])
+      groupsMap.get(key)!.push(r)
+    }
+
+    const keys = Array.from(groupsMap.keys())
+    const takenPOs = new Set(usedPONumbers.map(p => p.toUpperCase()))
+    const result: PendingVendorGroup[] = []
+
+    keys.forEach((key, idx) => {
+      const groupItems = groupsMap.get(key)!
+      const dispSupplier = getEffectiveVendor(groupItems[0])
+      const explicitPO = (vendorPOMap[key] || '').trim()
+
+      let assignedPO = explicitPO
+      if (!assignedPO) {
+        if (keys.length === 1) {
+          const topPO = supplierPONumber.trim()
+          assignedPO = topPO || generateNextPONumber(getDefaultPOPrefix(), takenPOs)
+        } else {
+          const seedPO = idx === 0
+            ? (supplierPONumber.trim() || getDefaultPOPrefix())
+            : getDefaultPOPrefix()
+          assignedPO = generateNextPONumber(
+            idx === 0 ? seedPO : (result[idx - 1]?.poNumber || seedPO),
+            takenPOs
+          )
+        }
+      }
+      takenPOs.add(assignedPO.toUpperCase())
+
+      const groupQty = groupItems.reduce((s, r) => s + (r.poQty || 0), 0)
+      const groupAmt = Math.round(
+        groupItems.reduce((s, r) => s + (r.poQty || 0) * (r.unitPrice || 0), 0) * 100
+      ) / 100
+
+      result.push({
+        vendorKey: key,
+        supplierName: dispSupplier,
+        poNumber: assignedPO,
+        items: groupItems,
+        totalQty: Math.round(groupQty * 100) / 100,
+        totalAmount: groupAmt,
+      })
+    })
+
+    return result
+  })()
 
   const [vaultManifest, setVaultManifest] = useState<ManifestCertificate[]>([])
   useEffect(() => {
@@ -312,17 +421,39 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
     })
   }
 
-  // Update item field
+  // Update item field and retain draft across partial PO submissions
   const handleUpdateItem = (id: string, field: keyof POItemRow, val: any) => {
+    const existingDraft = pendingDraftsRef.current.get(id) || {}
+    pendingDraftsRef.current.set(id, { ...existingDraft, [field]: val })
     setPoItems(prev => prev.map(r => r.id === id ? { ...r, [field]: val } : r))
   }
 
-  const validateSelectedLCodes = (): boolean => {
-    if (includedItems.length === 0) {
+  // Assign the top-level Supplier Name to all currently selected rows
+  const handleAssignVendorToSelected = (targetVendor?: string) => {
+    const clean = (targetVendor ?? supplierName).trim()
+    if (!clean) {
+      alert('Please select or enter a Supplier Name first.')
+      return
+    }
+    const selectedIds = new Set(includedItems.map(r => r.id))
+    if (selectedIds.size === 0) {
+      alert('Please select at least one pending item first.')
+      return
+    }
+    selectedIds.forEach(id => {
+      const existingDraft = pendingDraftsRef.current.get(id) || {}
+      pendingDraftsRef.current.set(id, { ...existingDraft, vendorName: clean })
+    })
+    setPoItems(prev => prev.map(r => (selectedIds.has(r.id) ? { ...r, vendorName: clean } : r)))
+    showToast(`Assigned "${clean}" to ${selectedIds.size} selected item(s).`)
+  }
+
+  const validateSelectedLCodes = (targetItems: POItemRow[] = includedItems): boolean => {
+    if (targetItems.length === 0) {
       alert('Please select at least one L-Code or Non-Stock item first.')
       return false
     }
-    const missing = includedItems.filter(r => !r.l_code.trim())
+    const missing = targetItems.filter(r => !r.l_code.trim())
     if (missing.length > 0) {
       const labels = missing.map(r => `#${r.client_po_item_no || r.sl_no}`).join(', ')
       alert(`Please select an L-Code for all selected non-stock Local Purchase items (missing on Item ${labels}).`)
@@ -331,46 +462,85 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
     return true
   }
 
-  // Finalize & Create Purchase Order (deducts ordered qty from pending items & retains remaining pending qty)
-  const commitPurchaseOrder = (stayInSelectionAfterCreate: boolean) => {
-    if (!validateSelectedLCodes()) return
+  // Finalize & Create one or multiple Purchase Orders (grouped by Vendor; supports partial splits)
+  const commitPurchaseOrder = (stayInSelectionAfterCreate: boolean, onlyVendorKey?: string) => {
+    const targetGroups = onlyVendorKey
+      ? vendorGroupsToCreate.filter(g => g.vendorKey === onlyVendorKey)
+      : vendorGroupsToCreate
 
-    const activeSupp = supplierName.trim() || 'LOCAL PURCHASE'
-    const activePO = supplierPONumber.trim() || 'LP-PO'
+    const targetRows = targetGroups.flatMap(g => g.items)
+    if (!validateSelectedLCodes(targetRows)) return
 
-    const poItemMap = new Map(poItems.map(r => [r.id, r]))
+    // Validate distinct, non-empty PO numbers across vendor groups
+    const seenPOs = new Set<string>()
+    for (const grp of targetGroups) {
+      const poTrim = grp.poNumber.trim()
+      if (!poTrim) {
+        alert(`Please enter a PO Number for vendor "${grp.supplierName}".`)
+        return
+      }
+      if (seenPOs.has(poTrim.toUpperCase())) {
+        alert(`Duplicate PO Number "${poTrim}" detected across multiple vendors. Each vendor PO must have a unique PO number.`)
+        return
+      }
+      seenPOs.add(poTrim.toUpperCase())
+    }
+
+    const rowVendorGroupMap = new Map<string, PendingVendorGroup>()
+    targetGroups.forEach(grp => {
+      grp.items.forEach(it => rowVendorGroupMap.set(it.id, grp))
+    })
+
     const newItems: SourcingLineItem[] = []
-
     let appliedCount = 0
     let splitCount = 0
+    let splitSeq = 0
     const orderedRowIds = new Set<string>()
+    const partialSplitRowIds = new Set<string>()
+    const stampBase = Date.now()
 
     worksheetData.items.forEach(orig => {
-      const state = poItemMap.get(orig.id)
+      const state = rowVendorGroupMap.get(orig.id)
+      const grp = state
 
-      if (!state || !state.included || state.inStock) {
+      if (!grp) {
         newItems.push(orig)
         return
       }
 
-      const pendingQty = state.totalQty
-      const poQty = Math.min(pendingQty, Math.max(1, state.poQty))
-      const suppUnitPrice = Number(state.unitPrice || 0)
+      const rowState = grp.items.find(i => i.id === orig.id)!
+      const activeSupp = grp.supplierName
+      const activePO = grp.poNumber.trim()
+      const pendingQty = rowState.totalQty
+      const poQty = Math.min(pendingQty, Math.max(1, rowState.poQty))
+      const suppUnitPrice = Number(rowState.unitPrice || 0)
       const linePurchaseTotal = Math.round(poQty * suppUnitPrice * 100) / 100
-      const make = state.make
-      const coo = state.countryOfOrigin
-      const remarks = state.remarks
-      const heatNum = state.heat_number
-      const certRef = state.certificate_number
-      const lCode = state.l_code.trim()
+      const make = rowState.make
+      const coo = rowState.countryOfOrigin
+      const remarks = rowState.remarks
+      const heatNum = rowState.heat_number
+      const certRef = rowState.certificate_number
+      const lCode = rowState.l_code.trim()
       const origTotalOrderQty = extractTotalQtyNumber(orig.qty) || pendingQty
 
       orderedRowIds.add(orig.id)
 
+      const poMetadata = {
+        po_date: poDate,
+        po_delivery_date: deliveryDate,
+        po_payment_terms: paymentTerms,
+        po_delivery_location: deliveryLocation,
+        po_currency: currency,
+        po_notes: poNotes,
+      }
+
       if (poQty >= pendingQty) {
+        const isPartialCompletion = origTotalOrderQty > pendingQty
+        const qtyDisplay = isPartialCompletion ? `${pendingQty} OF ${origTotalOrderQty}` : pendingQty
         newItems.push({
           ...orig,
-          qty: pendingQty,
+          qty: qtyDisplay,
+          ...(isPartialCompletion ? { split_qty: `${pendingQty} OF ${origTotalOrderQty}`, total_qty: origTotalOrderQty } : {}),
           unit_price: suppUnitPrice > 0 ? suppUnitPrice : orig.unit_price,
           total_price: suppUnitPrice > 0 ? linePurchaseTotal : orig.total_price,
           supplier_unit_price: suppUnitPrice,
@@ -386,6 +556,7 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
           purchase_type: 'local_purchase',
           po_ordered_qty: pendingQty,
           po_created: true,
+          ...poMetadata,
           remarks: remarks ? `${remarks}; Local PO: ${activePO} (${lCode})` : `Local PO: ${activePO} (${lCode})`,
           is_machined: true,
         })
@@ -393,6 +564,7 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
       } else {
         const remainingQty = Math.round((pendingQty - poQty) * 100) / 100
         const origUnitP = orig.unit_price || 0
+        partialSplitRowIds.add(orig.id)
 
         // Remaining pending non-stock / L-Code balance for subsequent PO creation
         newItems.push({
@@ -411,9 +583,10 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
         })
 
         // Created Purchase Order slice (excluded from subsequent PO list)
+        splitSeq += 1
         newItems.push({
           ...orig,
-          id: `${orig.id}-PO-${Date.now()}`,
+          id: `${orig.id}-PO-${stampBase}-${splitSeq}`,
           client_po_item_no: orig.client_po_item_no,
           qty: `${poQty} OF ${origTotalOrderQty}`,
           split_qty: `${poQty} OF ${origTotalOrderQty}`,
@@ -433,6 +606,7 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
           purchase_type: 'local_purchase',
           po_ordered_qty: poQty,
           po_created: true,
+          ...poMetadata,
           remarks: remarks ? `${remarks}; Local PO: ${activePO} (${lCode})` : `Local PO: ${activePO} (${lCode})`,
           is_machined: true,
         })
@@ -442,22 +616,71 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
       }
     })
 
-    // Prune finalized full items from sticky selection while keeping remaining pending selections clean
+    // Prune finalized full items from sticky selection & pending drafts while keeping remaining pending edits intact
     if (stickyCheckedIdsRef.current) {
       orderedRowIds.forEach(id => stickyCheckedIdsRef.current?.delete(id))
     }
+    orderedRowIds.forEach(id => {
+      if (partialSplitRowIds.has(id)) {
+        const existingDraft = pendingDraftsRef.current.get(id)
+        if (existingDraft) {
+          const { poQty: _dropped, ...rest } = existingDraft
+          pendingDraftsRef.current.set(id, rest)
+        }
+      } else {
+        pendingDraftsRef.current.delete(id)
+      }
+    })
+
+    // Clear per-vendor PO overrides for created vendors
+    setVendorPOMap(prev => {
+      const next = { ...prev }
+      targetGroups.forEach(g => { delete next[g.vendorKey] })
+      return next
+    })
 
     const renumbered = newItems.map((it, idx) => ({ ...it, sl_no: idx + 1 }))
-    setIsCreatePOModalOpen(false)
+
+    // Only close modal if all pending selected items were committed
+    const remainingIncluded = includedItems.filter(it => !orderedRowIds.has(it.id))
+    if (remainingIncluded.length === 0 || !onlyVendorKey) {
+      setIsCreatePOModalOpen(false)
+    }
+
     onApply(renumbered, stayInSelectionAfterCreate)
-    showToast(`Created Purchase Order #${activePO} (${appliedCount} item(s), ${splitCount} partial split, total ${currency} ${totalPOAmount.toLocaleString(undefined, { minimumFractionDigits: 2 })})!`)
+
+    if (targetGroups.length === 1) {
+      const single = targetGroups[0]
+      showToast(
+        `Created Purchase Order #${single.poNumber} for ${single.supplierName} (${appliedCount} item(s), ${splitCount} partial split, total ${currency} ${single.totalAmount.toLocaleString(undefined, { minimumFractionDigits: 2 })})!`
+      )
+    } else {
+      const summary = targetGroups.map(g => `#${g.poNumber} (${g.supplierName}: ${g.items.length})`).join(', ')
+      const grandTotal = targetGroups.reduce((s, g) => s + g.totalAmount, 0)
+      showToast(
+        `Created ${targetGroups.length} Purchase Orders: ${summary} — Total ${currency} ${grandTotal.toLocaleString(undefined, { minimumFractionDigits: 2 })}!`
+      )
+    }
 
     if (stayInSelectionAfterCreate) {
-      // Increment suggested PO number cleanly for the next PO batch
-      const match = activePO.match(/^(.*?)(\d+)$/)
-      if (match) {
-        const nextNum = String(Number(match[2]) + 1).padStart(match[2].length, '0')
-        setSupplierPONumber(`${match[1]}${nextNum}`)
+      const masterStock = db.getMasterStockView()
+      const activeOrder = db.getOrders().find(
+        o => o.id === db.getActiveOrderId() || (worksheetData.msg_ref && o.so_number === worksheetData.msg_ref)
+      )
+      const activeAllocs = activeOrder?.allocations || []
+      const remainingPendingCount = renumbered.filter(
+        it => getRemainingPurchaseQty(it, masterStock, activeAllocs) > 0
+      ).length
+
+      const allNowUsedPOs = renumbered
+        .filter(it => !it.is_rejected && (it.po_created || Boolean((it.supplier_po_number || '').trim())))
+        .map(it => (it.supplier_po_number || '').trim())
+        .filter(Boolean)
+      const lastPO = targetGroups[targetGroups.length - 1]?.poNumber || supplierPONumber
+      setSupplierPONumber(generateNextPONumber(lastPO, allNowUsedPOs))
+
+      if (remainingPendingCount === 0) {
+        setActiveSubTab('created_pos')
       }
     } else {
       onBack()
@@ -467,7 +690,7 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
   const handleApplyToWorksheet = () => commitPurchaseOrder(false)
   const handleFinalizeCreatePO = () => commitPurchaseOrder(true)
 
-  // Supplier-wise grouped PO items & Rejected Items traceability state
+  // Created Purchase Orders & Supplier-wise grouped PO items & Rejected Items traceability state
   const orderedSupplierLines = worksheetData.items.filter(it => {
     const supp = (it.supplier_name || '').trim()
     return (
@@ -478,9 +701,87 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
     )
   })
 
+  const createdPOGroups = groupItemsIntoPOOrders(worksheetData.items, currency)
   const supplierNames = Array.from(new Set(orderedSupplierLines.map(it => it.supplier_name.trim())))
   const pendingRejectedItems = worksheetData.items.filter(it => it.is_rejected && !it.reordered)
   const reorderedRejectedItems = worksheetData.items.filter(it => it.is_rejected && it.reordered)
+
+  const toggleCollapsePOCard = (poKey: string) => {
+    setCollapsedPOCards(prev => {
+      const next = new Set(prev)
+      if (next.has(poKey)) next.delete(poKey)
+      else next.add(poKey)
+      return next
+    })
+  }
+
+  const handleExportCreatedPOExcel = async (group: CreatedPurchaseOrderGroup) => {
+    setIsExporting(true)
+    try {
+      const targetItems: SourcingLineItem[] = group.items.map((it, idx) => ({
+        ...it,
+        sl_no: idx + 1,
+        qty: extractQtyNumber(it.qty),
+        unit_price: Number(it.supplier_unit_price ?? it.unit_price ?? 0),
+        total_price: Math.round(extractQtyNumber(it.qty) * Number(it.supplier_unit_price ?? it.unit_price ?? 0) * 100) / 100,
+      }))
+      await generateStoresSummaryExcel(
+        {
+          ...worksheetData,
+          client: group.supplierName,
+          po_number: group.poNumber,
+          currency: group.currency,
+          items: targetItems,
+        },
+        false
+      )
+      showToast(`Purchase Order #${group.poNumber} (${group.supplierName}) Excel downloaded!`)
+    } catch (err: any) {
+      alert('Error exporting Created PO Excel: ' + err.message)
+    } finally {
+      setIsExporting(false)
+    }
+  }
+
+  const handleDownloadCreatedPOPdf = async (group: CreatedPurchaseOrderGroup) => {
+    setIsExporting(true)
+    try {
+      await downloadSingleSupplierPOPdf(group.items, {
+        supplierName: group.supplierName,
+        supplierPONumber: group.poNumber,
+        msgRef: worksheetData.msg_ref,
+        customerPONumber: worksheetData.po_number,
+        currency: group.currency,
+        poDate: group.poDate,
+        deliveryDate: group.deliveryDate,
+        paymentTerms: group.paymentTerms,
+        deliveryLocation: group.deliveryLocation,
+        notes: group.notes,
+      })
+      showToast(`Purchase Order #${group.poNumber} (${group.supplierName}) PDF downloaded!`)
+    } catch (err: any) {
+      alert('Error generating Created PO PDF: ' + err.message)
+    } finally {
+      setIsExporting(false)
+    }
+  }
+
+  const handleDownloadAllCreatedPOsZip = async () => {
+    if (orderedSupplierLines.length === 0) return
+    setIsExporting(true)
+    try {
+      await generateSupplierPOZip({
+        ...worksheetData,
+        currency,
+        items: orderedSupplierLines,
+      })
+      showToast(`Downloaded all ${createdPOGroups.length} Created Purchase Order PDF(s) in ZIP!`)
+    } catch (err: any) {
+      alert('Error bundling Created POs ZIP: ' + err.message)
+    } finally {
+      setIsExporting(false)
+    }
+  }
 
   const existingPOOptions = Array.from(
     orderedSupplierLines.reduce((map, it) => {
@@ -575,6 +876,11 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
         supplier_total_price: Math.round(qtyNum * unitP * 100) / 100,
         po_created: true,
         po_ordered_qty: qtyNum,
+        po_date: poDate,
+        po_delivery_date: deliveryDate,
+        po_payment_terms: paymentTerms,
+        po_delivery_location: deliveryLocation,
+        po_currency: currency,
         is_rejected: false,
         reordered: false,
         rejection_reason: it.rejection_reason,
@@ -599,55 +905,59 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
     showToast(`Reordered ${targets.length} rejected item(s) via ${modeLabel} #${poTrimmed} (${suppTrimmed}).`)
 
     if (modeLabel === 'New PO') {
-      const m = poTrimmed.match(/^(.*?)(\d+)$/)
-      if (m) {
-        const nextNum = String(Number(m[2]) + 1).padStart(m[2].length, '0')
-        setReorderNewPO(`${m[1]}${nextNum}`)
-      }
+      setReorderNewPO(generateNextPONumber(poTrimmed, [...usedPONumbers, poTrimmed]))
     }
   }
 
-  // Export PO Excel
-  const handleExportPOExcel = async () => {
-    if (!validateSelectedLCodes()) return
+  // Export PO Excel (supports single-vendor and multi-vendor pending batches)
+  const handleExportPOExcel = async (onlyVendorKey?: string) => {
+    const groups = onlyVendorKey
+      ? vendorGroupsToCreate.filter(g => g.vendorKey === onlyVendorKey)
+      : vendorGroupsToCreate
+    const targetRows = groups.flatMap(g => g.items)
+    if (!validateSelectedLCodes(targetRows)) return
+
     setIsExporting(true)
     try {
-      const activeSupp = supplierName.trim() || 'LOCAL PURCHASE'
-      const activePO = supplierPONumber.trim() || 'LP-PO'
+      for (const grp of groups) {
+        const targetItems: SourcingLineItem[] = grp.items.map((it, idx) => ({
+          id: it.id,
+          sl_no: idx + 1,
+          client_po_item_no: it.client_po_item_no,
+          description: it.description,
+          qty: it.poQty,
+          uom: it.uom,
+          unit_price: it.unitPrice,
+          total_price: it.poQty * it.unitPrice,
+          make: it.make,
+          country_of_origin: it.countryOfOrigin,
+          remarks: it.remarks,
+          supplier_name: grp.supplierName,
+          supplier_po_number: grp.poNumber,
+          heat_number: it.heat_number || '',
+          certificate_number: it.certificate_number || '',
+          hs_code: '',
+          unit_weight_kg: 0,
+          total_net_weight_kg: 0,
+          total_gross_weight_kg: 0,
+          package_no: `PKG # 01`,
+          is_machined: true,
+        }))
 
-      const targetItems: SourcingLineItem[] = includedItems.map((it, idx) => ({
-        id: it.id,
-        sl_no: idx + 1,
-        client_po_item_no: it.client_po_item_no,
-        description: it.description,
-        qty: it.poQty,
-        uom: it.uom,
-        unit_price: it.unitPrice,
-        total_price: it.poQty * it.unitPrice,
-        make: it.make,
-        country_of_origin: it.countryOfOrigin,
-        remarks: it.remarks,
-        supplier_name: activeSupp,
-        supplier_po_number: activePO,
-        heat_number: it.heat_number || '',
-        certificate_number: it.certificate_number || '',
-        hs_code: '',
-        unit_weight_kg: 0,
-        total_net_weight_kg: 0,
-        total_gross_weight_kg: 0,
-        package_no: `PKG # 01`,
-        is_machined: true,
-      }))
+        const exportData: SourcingWorksheetData = {
+          ...worksheetData,
+          client: grp.supplierName,
+          po_number: grp.poNumber,
+          items: targetItems,
+        }
 
-      const exportData: SourcingWorksheetData = {
-        ...worksheetData,
-        client: activeSupp,
-        po_number: activePO,
-        items: targetItems,
+        await generateStoresSummaryExcel(exportData, false)
       }
-
-      await generateStoresSummaryExcel(exportData, false)
-      showToast(`Supplier Purchase Order ${activePO} (.xlsx) downloaded successfully!`)
+      if (groups.length === 1) {
+        showToast(`Supplier Purchase Order ${groups[0].poNumber} (.xlsx) downloaded successfully!`)
+      } else {
+        showToast(`Downloaded ${groups.length} Supplier Purchase Order Excel files!`)
+      }
     } catch (err: any) {
       alert('Error exporting Supplier PO: ' + err.message)
     } finally {
@@ -867,10 +1177,15 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
           try {
             let stampedBytes = rawBytes
             if (applyStamp) {
+              const itemPO =
+                vendorGroupsToCreate.find(g => g.items.some(gi => gi.id === it.id))?.poNumber ||
+                supplierPONumber ||
+                worksheetData.po_number ||
+                'PO-MSG'
               stampedBytes = await stampMTCDocument(
                 rawBytes,
                 {
-                  poNo: supplierPONumber || worksheetData.po_number || 'PO-MSG',
+                  poNo: itemPO,
                   itemNo: it.client_po_item_no || String(it.sl_no),
                   qty: `${it.poQty} ${it.uom}`,
                   sign: inspectorName,
@@ -922,10 +1237,15 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
           try {
             let stampedBytes = rawBytes
             if (applyStamp) {
+              const itemPO =
+                vendorGroupsToCreate.find(g => g.items.some(gi => gi.id === it.id))?.poNumber ||
+                supplierPONumber ||
+                worksheetData.po_number ||
+                'PO-MSG'
               stampedBytes = await stampMTCDocument(
                 rawBytes,
                 {
-                  poNo: supplierPONumber || worksheetData.po_number || 'PO-MSG',
+                  poNo: itemPO,
                   itemNo: it.client_po_item_no || String(it.sl_no),
                   qty: `${it.poQty} ${it.uom}`,
                   sign: inspectorName,
@@ -1008,76 +1328,105 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
 
         {/* PO Actions Toolbar */}
         <div className="flex flex-wrap items-center gap-2">
-          {/* 1. Download PO Excel */}
-          <button
-            onClick={handleExportPOExcel}
-            disabled={isExporting || includedItems.length === 0}
-            className="bg-white hover:bg-slate-50 border border-slate-300 disabled:opacity-50 text-slate-700 font-semibold text-xs px-3 py-1.5 rounded-md flex items-center space-x-1.5 transition-colors cursor-pointer"
-            title="Export official Supplier PO to Excel"
-          >
-            <Download className="h-3.5 w-3.5 text-slate-500" />
-            <span>Supplier PO (.xlsx)</span>
-          </button>
+          {activeSubTab === 'create_po' ? (
+            <>
+              {/* 1. Download PO Excel */}
+              <button
+                onClick={() => handleExportPOExcel()}
+                disabled={isExporting || includedItems.length === 0}
+                className="bg-white hover:bg-slate-50 border border-slate-300 disabled:opacity-50 text-slate-700 font-semibold text-xs px-3 py-1.5 rounded-md flex items-center space-x-1.5 transition-colors cursor-pointer"
+                title="Export official Supplier PO to Excel (exports one file per vendor when multiple vendors are selected)"
+              >
+                <Download className="h-3.5 w-3.5 text-slate-500" />
+                <span>{vendorGroupsToCreate.length > 1 ? `Export ${vendorGroupsToCreate.length} POs (.xlsx)` : 'Supplier PO (.xlsx)'}</span>
+              </button>
 
-          {/* 2. Upload PO MTCs */}
-          <button
-            onClick={() => bulkFileInputRef.current?.click()}
-            disabled={isUploadingCert}
-            className="bg-white hover:bg-slate-50 border border-slate-300 disabled:opacity-50 text-slate-700 font-semibold text-xs px-3 py-1.5 rounded-md flex items-center space-x-1.5 transition-colors cursor-pointer"
-            title="Upload supplier MTC PDFs or ZIP archive for this PO"
-          >
-            <Upload className="h-3.5 w-3.5 text-slate-500" />
-            <span>{isUploadingCert ? 'Uploading...' : 'Upload MTCs (PDF/ZIP)'}</span>
-          </button>
+              {/* 2. Upload PO MTCs */}
+              <button
+                onClick={() => bulkFileInputRef.current?.click()}
+                disabled={isUploadingCert}
+                className="bg-white hover:bg-slate-50 border border-slate-300 disabled:opacity-50 text-slate-700 font-semibold text-xs px-3 py-1.5 rounded-md flex items-center space-x-1.5 transition-colors cursor-pointer"
+                title="Upload supplier MTC PDFs or ZIP archive for this PO"
+              >
+                <Upload className="h-3.5 w-3.5 text-slate-500" />
+                <span>{isUploadingCert ? 'Uploading...' : 'Upload MTCs (PDF/ZIP)'}</span>
+              </button>
 
-          {/* 3. Download PO MTC Package PDF */}
-          <button
-            onClick={handleDownloadPOMTCPackage}
-            disabled={isPackaging || includedItems.length === 0}
-            className="bg-white hover:bg-slate-50 border border-slate-300 disabled:opacity-50 text-slate-700 font-semibold text-xs px-3 py-1.5 rounded-md flex items-center space-x-1.5 transition-colors cursor-pointer"
-            title="Download all attached certificates for this PO merged into a single multi-page stamped PDF"
-          >
-            <FileCheck2 className="h-3.5 w-3.5 text-blue-600" />
-            <span>{isPackaging ? 'Packaging...' : 'PO MTC Package (.pdf)'}</span>
-          </button>
+              {/* 3. Download PO MTC Package PDF */}
+              <button
+                onClick={handleDownloadPOMTCPackage}
+                disabled={isPackaging || includedItems.length === 0}
+                className="bg-white hover:bg-slate-50 border border-slate-300 disabled:opacity-50 text-slate-700 font-semibold text-xs px-3 py-1.5 rounded-md flex items-center space-x-1.5 transition-colors cursor-pointer"
+                title="Download all attached certificates for this PO merged into a single multi-page stamped PDF"
+              >
+                <FileCheck2 className="h-3.5 w-3.5 text-blue-600" />
+                <span>{isPackaging ? 'Packaging...' : 'PO MTC Package (.pdf)'}</span>
+              </button>
 
-          {/* 4. Download All MTCs ZIP */}
-          <button
-            onClick={handleDownloadPOZip}
-            disabled={isPackaging || includedItems.length === 0}
-            className="bg-white hover:bg-slate-50 border border-slate-300 disabled:opacity-50 text-slate-700 font-semibold text-xs px-3 py-1.5 rounded-md flex items-center space-x-1.5 transition-colors cursor-pointer"
-            title="Download all stamped certificates for this PO bundled in a .zip archive"
-          >
-            <Archive className="h-3.5 w-3.5 text-slate-500" />
-            <span>MTCs (.zip)</span>
-          </button>
+              {/* 4. Download All MTCs ZIP */}
+              <button
+                onClick={handleDownloadPOZip}
+                disabled={isPackaging || includedItems.length === 0}
+                className="bg-white hover:bg-slate-50 border border-slate-300 disabled:opacity-50 text-slate-700 font-semibold text-xs px-3 py-1.5 rounded-md flex items-center space-x-1.5 transition-colors cursor-pointer"
+                title="Download all stamped certificates for this PO bundled in a .zip archive"
+              >
+                <Archive className="h-3.5 w-3.5 text-slate-500" />
+                <span>MTCs (.zip)</span>
+              </button>
 
-          {/* 5. Open Create PO Popup */}
-          <button
-            type="button"
-            onClick={() => setIsCreatePOModalOpen(true)}
-            disabled={includedItems.length === 0}
-            className="bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed text-white font-semibold text-xs px-3.5 py-1.5 rounded-md flex items-center space-x-1.5 shadow-sm transition-colors cursor-pointer"
-            title="Review selected L-Code / Non-Stock items in Create PO pop-up"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            <span>Create PO ({includedItems.length})</span>
-          </button>
+              {/* 5. Open Create PO Popup */}
+              <button
+                type="button"
+                onClick={() => setIsCreatePOModalOpen(true)}
+                disabled={includedItems.length === 0}
+                className="bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed text-white font-semibold text-xs px-3.5 py-1.5 rounded-md flex items-center space-x-1.5 shadow-sm transition-colors cursor-pointer"
+                title="Review selected L-Code / Non-Stock items in Create PO pop-up"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>
+                  {vendorGroupsToCreate.length > 1
+                    ? `Create ${vendorGroupsToCreate.length} POs (${includedItems.length})`
+                    : `Create PO (${includedItems.length})`}
+                </span>
+              </button>
 
-          {/* 6. Apply & Sync to Worksheet */}
-          <button
-            onClick={handleApplyToWorksheet}
-            disabled={includedItems.length === 0}
-            className="bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-semibold text-xs px-3.5 py-1.5 rounded-md flex items-center space-x-1.5 shadow-sm transition-colors cursor-pointer"
-            title="Save and synchronize all PO fields and MTC attachments back into main worksheet"
-          >
-            <Save className="h-3.5 w-3.5" />
-            <span>Apply &amp; Sync</span>
-          </button>
+              {/* 6. Apply & Sync to Worksheet */}
+              <button
+                onClick={handleApplyToWorksheet}
+                disabled={includedItems.length === 0}
+                className="bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-semibold text-xs px-3.5 py-1.5 rounded-md flex items-center space-x-1.5 shadow-sm transition-colors cursor-pointer"
+                title="Save and synchronize all PO fields and MTC attachments back into main worksheet"
+              >
+                <Save className="h-3.5 w-3.5" />
+                <span>Apply &amp; Sync</span>
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={() => setActiveSubTab('create_po')}
+                className="bg-white hover:bg-slate-50 border border-slate-300 text-slate-700 font-semibold text-xs px-3 py-1.5 rounded-md flex items-center space-x-1.5 transition-colors cursor-pointer"
+              >
+                <Plus className="h-3.5 w-3.5 text-blue-600" />
+                <span>Pending Items ({poItems.length})</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleDownloadAllCreatedPOsZip}
+                disabled={isExporting || createdPOGroups.length === 0}
+                className="bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-semibold text-xs px-3.5 py-1.5 rounded-md flex items-center space-x-1.5 shadow-sm transition-colors cursor-pointer"
+                title="Download all created Purchase Orders as PDFs bundled in a ZIP"
+              >
+                <Archive className="h-3.5 w-3.5" />
+                <span>Download All POs (.zip)</span>
+              </button>
+            </>
+          )}
         </div>
       </div>
 
-      {/* Supplier-wise & Rejected Material Management Tabs Bar */}
+      {/* Created POs, Supplier-wise & Rejected Material Management Tabs Bar */}
       <div className="bg-slate-100 p-1.5 rounded-lg border border-slate-200 flex flex-wrap items-center gap-1.5">
         <button
           type="button"
@@ -1091,6 +1440,21 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
           <span>Create PO (Pending)</span>
           <span className={`text-[10px] font-mono px-1.5 py-0.2 rounded-full ${activeSubTab === 'create_po' ? 'bg-blue-500 text-white' : 'bg-slate-100 text-slate-700'}`}>
             {poItems.length}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveSubTab('created_pos')}
+          className={`px-3 py-1.5 rounded-md text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer ${activeSubTab === 'created_pos'
+            ? 'bg-indigo-600 text-white shadow-xs'
+            : 'bg-white hover:bg-slate-50 text-indigo-700 border border-indigo-200'
+            }`}
+        >
+          <ClipboardList className="h-3.5 w-3.5" />
+          <span>Created POs</span>
+          <span className={`text-[10px] font-mono px-1.5 py-0.2 rounded-full ${activeSubTab === 'created_pos' ? 'bg-indigo-500 text-white' : 'bg-indigo-50 text-indigo-700'}`}>
+            {createdPOGroups.length}
           </span>
         </button>
 
@@ -1133,116 +1497,290 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
         </button>
       </div>
 
-      {/* Supplier Tab View (Receipt Heat/Cert + Reject Material Option) */}
-      {activeSubTab.startsWith('supplier:') && (() => {
-        const activeSuppName = activeSubTab.slice('supplier:'.length)
-        const suppItems = orderedSupplierLines.filter(it => it.supplier_name.trim() === activeSuppName)
-        const suppTotalValue = suppItems.reduce(
-          (sum, it) => sum + extractQtyNumber(it.qty) * Number(it.supplier_unit_price ?? it.unit_price ?? 0),
-          0
-        )
-        const distinctPOs = Array.from(new Set(suppItems.map(it => it.supplier_po_number).filter(Boolean)))
+      {/* Created POs Overview & Order Register View */}
+      {(() => {
+        const renderCreatedPOCard = (group: CreatedPurchaseOrderGroup) => {
+          const isCollapsed = collapsedPOCards.has(group.key)
+          return (
+            <div key={group.key} className="bg-white rounded-lg shadow-xs border border-slate-200 overflow-hidden">
+              <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-start sm:items-center gap-2.5 flex-wrap">
+                  <button
+                    type="button"
+                    onClick={() => toggleCollapsePOCard(group.key)}
+                    aria-label={`Toggle PO ${group.poNumber} details`}
+                    className="p-1 rounded hover:bg-slate-200 text-slate-600 cursor-pointer"
+                  >
+                    {isCollapsed ? <ChevronRight className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
+                  </button>
+                  <span className="font-mono text-xs font-bold px-2.5 py-1 rounded bg-amber-100 text-amber-950 border border-amber-300">
+                    {group.poNumber}
+                  </span>
+                  <div>
+                    <div className="font-semibold text-sm text-slate-900 flex items-center gap-1.5 flex-wrap">
+                      <Building className="h-3.5 w-3.5 text-emerald-600" />
+                      <span>{group.supplierName}</span>
+                      <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200">
+                        {group.itemCount} Item(s) &bull; {group.totalQty} Qty
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-slate-500 flex flex-wrap items-center gap-x-3 gap-y-0.5 mt-0.5">
+                      {group.poDate && <span>Issued: <strong className="text-slate-700">{group.poDate}</strong></span>}
+                      {group.deliveryDate && <span>Delivery: <strong className="text-slate-700">{group.deliveryDate}</strong></span>}
+                      {group.paymentTerms && <span>Terms: <strong className="text-slate-700">{group.paymentTerms}</strong></span>}
+                      <span>MTCs: <strong className="text-slate-700">{group.mtcAttachedCount}/{group.itemCount}</strong></span>
+                    </div>
+                  </div>
+                </div>
 
-        return (
-          <div className="bg-white rounded-lg shadow-xs border border-slate-200 overflow-hidden">
-            <div className="px-4 py-3 bg-emerald-50/70 border-b border-emerald-200 flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h2 className="font-semibold text-sm text-slate-900 flex items-center gap-2">
-                  <Building className="h-4 w-4 text-emerald-600" />
-                  <span>{activeSuppName}</span>
-                </h2>
-                <p className="text-[11px] text-slate-600 mt-0.5">
-                  PO #(s): <strong className="font-mono text-slate-900">{distinctPOs.join(', ') || 'Pending'}</strong> &bull; {suppItems.length} Active Line(s) &bull; Total: <strong>{currency} {suppTotalValue.toLocaleString(undefined, { minimumFractionDigits: 2 })}</strong>
-                </p>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-xs font-semibold text-slate-700 bg-white border border-slate-200 px-2.5 py-1 rounded-md font-mono tabular-nums">
+                    Total: <strong className="text-emerald-700">{group.currency} {group.totalAmount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleExportCreatedPOExcel(group)}
+                    disabled={isExporting}
+                    className="px-2.5 py-1 rounded-md bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 text-[11px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                    title={`Export Excel for PO ${group.poNumber}`}
+                  >
+                    <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-600" />
+                    <span>PO (.xlsx)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleDownloadCreatedPOPdf(group)}
+                    disabled={isExporting}
+                    className="px-2.5 py-1 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                    title={`Download official PDF for PO ${group.poNumber}`}
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>PO (.pdf)</span>
+                  </button>
+                </div>
               </div>
-              <span className="text-[11px] text-emerald-800 bg-white border border-emerald-200 px-2.5 py-1 rounded-md font-medium">
-                Enter received Heat # &amp; Certificate # or click REJECT on discrepancy
-              </span>
+
+              {!isCollapsed && (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs border-collapse">
+                    <thead className="bg-slate-50 text-slate-600 text-[11px] font-semibold uppercase tracking-wider border-b border-slate-200">
+                      <tr>
+                        <th className="p-2.5 w-16 text-center">Item #</th>
+                        <th className="p-2.5 w-24">L-Code</th>
+                        <th className="p-2.5 min-w-[220px]">Description</th>
+                        <th className="p-2.5 w-24 text-center">Ordered Qty</th>
+                        <th className="p-2.5 w-24 text-right">Unit Price</th>
+                        <th className="p-2.5 w-28 text-right">Line Total</th>
+                        <th className="p-2.5 w-36">Heat Number (Receipt)</th>
+                        <th className="p-2.5 w-40">Certificate Number (MTC)</th>
+                        <th className="p-2.5 w-24 text-center">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {group.items.map(it => {
+                        const qNum = extractQtyNumber(it.qty)
+                        const unitP = Number(it.supplier_unit_price ?? it.unit_price ?? 0)
+                        const lineCost = Math.round(qNum * unitP * 100) / 100
+                        const isSplitLine = typeof it.qty === 'string' && /\bOF\b/i.test(it.qty)
+                        return (
+                          <tr key={it.id} className="hover:bg-slate-50/70">
+                            <td className="p-2.5 text-center font-mono font-bold text-slate-700">{it.client_po_item_no || it.sl_no}</td>
+                            <td className="p-2.5 font-mono text-indigo-700 font-semibold">{it.l_code || '-'}</td>
+                            <td className="p-2.5 text-slate-800">
+                              <div>{it.description}</div>
+                              {(it.make || it.country_of_origin) && (
+                                <div className="text-[10px] text-slate-500 mt-0.5">
+                                  {[it.make, it.country_of_origin].filter(Boolean).join(' • ')}
+                                </div>
+                              )}
+                              {it.original_po_number && (
+                                <span className="inline-block mt-0.5 text-[10px] font-medium text-blue-700 bg-blue-50 border border-blue-200 px-1.5 py-0.5 rounded">
+                                  Reorder for {it.original_po_number} ({it.rejection_reason})
+                                </span>
+                              )}
+                            </td>
+                            <td className="p-2.5 text-center font-bold">
+                              <div>{qNum} {it.uom}</div>
+                              {isSplitLine && (
+                                <div className="text-[10px] font-mono text-amber-700">{String(it.qty)}</div>
+                              )}
+                            </td>
+                            <td className="p-2.5 text-right font-mono text-slate-700">
+                              {unitP.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                            </td>
+                            <td className="p-2.5 text-right font-mono font-semibold text-slate-900">
+                              {group.currency} {lineCost.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                            </td>
+                            <td className="p-2.5">
+                              <input
+                                type="text"
+                                aria-label={`Receipt Heat Number for item ${it.client_po_item_no || it.sl_no}`}
+                                placeholder="Enter Heat #"
+                                value={it.heat_number || ''}
+                                onChange={e => handleUpdateSupplierReceiptField(it.id, 'heat_number', e.target.value)}
+                                className="w-full border border-slate-300 rounded px-2 py-1 font-mono text-xs bg-white text-slate-900"
+                              />
+                            </td>
+                            <td className="p-2.5">
+                              <input
+                                type="text"
+                                aria-label={`Receipt Certificate Number for item ${it.client_po_item_no || it.sl_no}`}
+                                placeholder="Enter Certificate #"
+                                value={it.certificate_number || ''}
+                                onChange={e => handleUpdateSupplierReceiptField(it.id, 'certificate_number', e.target.value)}
+                                className="w-full border border-slate-300 rounded px-2 py-1 font-mono text-xs bg-white text-slate-900"
+                              />
+                            </td>
+                            <td className="p-2.5 text-center">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setRejectTargetItem(it)
+                                  setRejectionReasonInput('')
+                                }}
+                                aria-label={`Reject item ${it.client_po_item_no || it.sl_no}`}
+                                className="px-2.5 py-1 rounded bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold cursor-pointer"
+                              >
+                                REJECT
+                              </button>
+                            </td>
+                          </tr>
+                        )
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </div>
+          )
+        }
 
-            {suppItems.length === 0 ? (
-              <div className="p-8 text-center text-xs text-slate-500">
-                No active items remaining under this supplier (all items were moved to Rejected Items or cleared).
+        if (activeSubTab === 'created_pos') {
+          const q = createdPOSearch.trim().toLowerCase()
+          const filteredGroups = createdPOGroups.filter(g => {
+            if (!q) return true
+            return (
+              g.poNumber.toLowerCase().includes(q) ||
+              g.supplierName.toLowerCase().includes(q) ||
+              g.items.some(it =>
+                (it.description || '').toLowerCase().includes(q) ||
+                (it.l_code || '').toLowerCase().includes(q)
+              )
+            )
+          })
+          const totalOrderedLines = createdPOGroups.reduce((s, g) => s + g.itemCount, 0)
+          const totalOrderedSpend = createdPOGroups.reduce((s, g) => s + g.totalAmount, 0)
+
+          return (
+            <div className="space-y-4">
+              {/* Created POs Summary & Filter Bar */}
+              <div className="bg-white rounded-lg shadow-xs border border-slate-200 p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-4 text-xs">
+                  <div>
+                    <h2 className="font-semibold text-sm text-slate-900 flex items-center gap-2">
+                      <ClipboardList className="h-4 w-4 text-indigo-600" />
+                      <span>Created Purchase Orders ({createdPOGroups.length})</span>
+                    </h2>
+                    <p className="text-[11px] text-slate-500">
+                      Each vendor PO is listed separately below with line items, pricing, receipt Heat/MTC tracking, and PDF/Excel export.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="px-2.5 py-1 rounded-md bg-indigo-50 text-indigo-800 border border-indigo-200 font-semibold">
+                      Vendors: {supplierNames.length}
+                    </span>
+                    <span className="px-2.5 py-1 rounded-md bg-slate-100 text-slate-800 border border-slate-200 font-semibold">
+                      Ordered Lines: {totalOrderedLines}
+                    </span>
+                    <span className="px-2.5 py-1 rounded-md bg-emerald-50 text-emerald-800 border border-emerald-200 font-semibold font-mono">
+                      Total Spend: {currency} {totalOrderedSpend.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <div className="relative w-full sm:w-64">
+                    <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-2.5" />
+                    <input
+                      type="text"
+                      value={createdPOSearch}
+                      onChange={e => setCreatedPOSearch(e.target.value)}
+                      placeholder="Filter by PO #, Vendor, L-Code..."
+                      className="w-full text-xs pl-8 pr-3 py-1.5 border border-slate-300 rounded-md bg-white text-slate-900 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                    />
+                  </div>
+                </div>
               </div>
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs border-collapse">
-                  <thead className="bg-slate-50 text-slate-600 text-[11px] font-semibold uppercase tracking-wider border-b border-slate-200">
-                    <tr>
-                      <th className="p-2.5 w-16 text-center">Item #</th>
-                      <th className="p-2.5 w-28">PO #</th>
-                      <th className="p-2.5 w-24">L-Code</th>
-                      <th className="p-2.5 min-w-[220px]">Description</th>
-                      <th className="p-2.5 w-20 text-center">Qty</th>
-                      <th className="p-2.5 w-40">Heat Number (Receipt)</th>
-                      <th className="p-2.5 w-44">Certificate Number (MTC)</th>
-                      <th className="p-2.5 w-28 text-right">Cost Value</th>
-                      <th className="p-2.5 w-28 text-center">Action</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {suppItems.map(it => {
-                      const qNum = extractQtyNumber(it.qty)
-                      const lineCost = Math.round(qNum * Number(it.supplier_unit_price ?? it.unit_price ?? 0) * 100) / 100
-                      return (
-                        <tr key={it.id} className="hover:bg-slate-50/70">
-                          <td className="p-2.5 text-center font-mono font-bold text-slate-700">{it.client_po_item_no || it.sl_no}</td>
-                          <td className="p-2.5 font-mono font-bold text-amber-900">{it.supplier_po_number}</td>
-                          <td className="p-2.5 font-mono text-indigo-700 font-semibold">{it.l_code || '-'}</td>
-                          <td className="p-2.5 text-slate-800">
-                            <div>{it.description}</div>
-                            {it.original_po_number && (
-                              <span className="inline-block mt-0.5 text-[10px] font-medium text-blue-700 bg-blue-50 border border-blue-200 px-1.5 py-0.5 rounded">
-                                Reorder for {it.original_po_number} ({it.rejection_reason})
-                              </span>
-                            )}
-                          </td>
-                          <td className="p-2.5 text-center font-bold">{qNum} {it.uom}</td>
-                          <td className="p-2.5">
-                            <input
-                              type="text"
-                              aria-label={`Receipt Heat Number for item ${it.client_po_item_no || it.sl_no}`}
-                              placeholder="Enter Heat #"
-                              value={it.heat_number || ''}
-                              onChange={e => handleUpdateSupplierReceiptField(it.id, 'heat_number', e.target.value)}
-                              className="w-full border border-slate-300 rounded px-2 py-1 font-mono text-xs bg-white text-slate-900"
-                            />
-                          </td>
-                          <td className="p-2.5">
-                            <input
-                              type="text"
-                              aria-label={`Receipt Certificate Number for item ${it.client_po_item_no || it.sl_no}`}
-                              placeholder="Enter Certificate #"
-                              value={it.certificate_number || ''}
-                              onChange={e => handleUpdateSupplierReceiptField(it.id, 'certificate_number', e.target.value)}
-                              className="w-full border border-slate-300 rounded px-2 py-1 font-mono text-xs bg-white text-slate-900"
-                            />
-                          </td>
-                          <td className="p-2.5 text-right font-mono font-semibold text-slate-800">
-                            {currency} {lineCost.toLocaleString(undefined, { minimumFractionDigits: 2 })}
-                          </td>
-                          <td className="p-2.5 text-center">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setRejectTargetItem(it)
-                                setRejectionReasonInput('')
-                              }}
-                              aria-label={`Reject item ${it.client_po_item_no || it.sl_no}`}
-                              className="px-2.5 py-1 rounded bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold cursor-pointer"
-                            >
-                              REJECT
-                            </button>
-                          </td>
-                        </tr>
-                      )
-                    })}
-                  </tbody>
-                </table>
+
+              {filteredGroups.length === 0 ? (
+                <div className="bg-white rounded-lg border border-slate-200 p-8 text-center text-xs text-slate-500 space-y-2">
+                  <div className="font-semibold text-slate-700">
+                    {createdPOGroups.length === 0
+                      ? 'No Purchase Orders have been created yet.'
+                      : 'No Created Purchase Orders match your search filter.'}
+                  </div>
+                  {createdPOGroups.length === 0 && poItems.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setActiveSubTab('create_po')}
+                      className="px-3.5 py-1.5 rounded-md bg-blue-600 hover:bg-blue-700 text-white font-semibold cursor-pointer"
+                    >
+                      Go to Create PO (Pending)
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  {filteredGroups.map(renderCreatedPOCard)}
+                </div>
+              )}
+            </div>
+          )
+        }
+
+        if (activeSubTab.startsWith('supplier:')) {
+          const activeSuppName = activeSubTab.slice('supplier:'.length)
+          const suppGroups = createdPOGroups.filter(
+            g => g.supplierName.toUpperCase() === activeSuppName.toUpperCase()
+          )
+          const suppItems = orderedSupplierLines.filter(it => it.supplier_name.trim() === activeSuppName)
+          const suppTotalValue = suppItems.reduce(
+            (sum, it) => sum + extractQtyNumber(it.qty) * Number(it.supplier_unit_price ?? it.unit_price ?? 0),
+            0
+          )
+          const distinctPOs = Array.from(new Set(suppItems.map(it => it.supplier_po_number).filter(Boolean)))
+
+          return (
+            <div className="space-y-4">
+              <div className="bg-white rounded-lg shadow-xs border border-slate-200 px-4 py-3 bg-emerald-50/70 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="font-semibold text-sm text-slate-900 flex items-center gap-2">
+                    <Building className="h-4 w-4 text-emerald-600" />
+                    <span>{activeSuppName}</span>
+                  </h2>
+                  <p className="text-[11px] text-slate-600 mt-0.5">
+                    PO #(s): <strong className="font-mono text-slate-900">{distinctPOs.join(', ') || 'Pending'}</strong> &bull; {suppGroups.length} PO(s) &bull; {suppItems.length} Active Line(s) &bull; Total: <strong>{currency} {suppTotalValue.toLocaleString(undefined, { minimumFractionDigits: 2 })}</strong>
+                  </p>
+                </div>
+                <span className="text-[11px] text-emerald-800 bg-white border border-emerald-200 px-2.5 py-1 rounded-md font-medium">
+                  Enter received Heat # &amp; Certificate # or click REJECT on discrepancy
+                </span>
               </div>
-            )}
-          </div>
-        )
+
+              {suppGroups.length === 0 ? (
+                <div className="bg-white rounded-lg border border-slate-200 p-8 text-center text-xs text-slate-500">
+                  No active items remaining under this supplier (all items were moved to Rejected Items or cleared).
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  {suppGroups.map(renderCreatedPOCard)}
+                </div>
+              )}
+            </div>
+          )
+        }
+
+        return null
       })()}
 
       {/* Rejected Items Tab (Pending Reorder + Traceability Log) */}
@@ -1461,28 +1999,46 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
         <>
       {/* PO Master Details Form */}
       <div className="bg-white p-5 rounded-lg shadow-xs border border-slate-200">
-        <div className="flex items-center justify-between pb-3 border-b border-slate-200 mb-4">
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-200 mb-4">
           <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-700 flex items-center space-x-2">
             <Building className="h-4 w-4 text-blue-600" />
             <span>1. Supplier &amp; Order Information</span>
           </h2>
-          <span className="text-xs bg-amber-100 text-amber-900 px-2.5 py-0.5 rounded-full font-semibold">
-            {includedItems.length} lines selected for PO
-          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs bg-amber-100 text-amber-900 px-2.5 py-0.5 rounded-full font-semibold">
+              {includedItems.length} lines selected
+            </span>
+            {vendorGroupsToCreate.length > 1 && (
+              <span className="text-xs bg-indigo-100 text-indigo-900 px-2.5 py-0.5 rounded-full font-semibold">
+                {vendorGroupsToCreate.length} Vendor POs to create
+              </span>
+            )}
+          </div>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
           {/* Supplier Selection */}
           <div className="lg:col-span-2">
-            <div className="flex justify-between items-center mb-1">
-              <label className="text-xs font-bold text-slate-700 uppercase">Supplier Name *</label>
-              <button
-                type="button"
-                onClick={() => setIsCustomSupplier(!isCustomSupplier)}
-                className="text-[11px] text-indigo-600 hover:text-indigo-800 font-semibold cursor-pointer"
-              >
-                {isCustomSupplier ? 'Select from list' : '+ Type custom name'}
-              </button>
+            <div className="flex justify-between items-center mb-1 gap-2">
+              <label className="text-xs font-bold text-slate-700 uppercase">Default / Bulk Supplier Name *</label>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleAssignVendorToSelected()}
+                  disabled={includedItems.length === 0}
+                  className="text-[11px] bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 px-2 py-0.5 rounded font-semibold cursor-pointer disabled:opacity-40"
+                  title="Assign this supplier to all currently checked items below"
+                >
+                  Assign to Selected ({includedItems.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsCustomSupplier(!isCustomSupplier)}
+                  className="text-[11px] text-indigo-600 hover:text-indigo-800 font-semibold cursor-pointer"
+                >
+                  {isCustomSupplier ? 'Select from list' : '+ Type custom name'}
+                </button>
+              </div>
             </div>
             {isCustomSupplier ? (
               <input
@@ -1508,7 +2064,9 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
 
           {/* Supplier PO Number */}
           <div>
-            <label className="block text-xs font-bold text-slate-700 uppercase mb-1">Supplier PO Number *</label>
+            <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+              {vendorGroupsToCreate.length > 1 ? 'Starting / Base PO Number *' : 'Supplier PO Number *'}
+            </label>
             <input
               type="text"
               placeholder="e.g. LP-PO-2026-01"
@@ -1576,6 +2134,46 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
             />
           </div>
         </div>
+
+        {/* Multi-Vendor Batch Preview Strip */}
+        {vendorGroupsToCreate.length > 0 && (
+          <div className="mt-4 pt-3 border-t border-slate-200 flex flex-wrap items-center gap-2 text-xs">
+            <span className="font-semibold text-slate-600">
+              {vendorGroupsToCreate.length > 1
+                ? `Multi-Vendor PO Plan (${vendorGroupsToCreate.length} separate POs):`
+                : 'PO Plan:'}
+            </span>
+            {vendorGroupsToCreate.map(grp => (
+              <div
+                key={grp.vendorKey}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-slate-50 border border-slate-200 text-[11px]"
+              >
+                <Building className="h-3 w-3 text-emerald-600" />
+                <strong className="text-slate-800">{grp.supplierName}</strong>
+                <span className="text-slate-400">&bull;</span>
+                <input
+                  type="text"
+                  aria-label={`Vendor PO Number for ${grp.supplierName}`}
+                  value={vendorPOMap[grp.vendorKey] ?? grp.poNumber}
+                  onChange={e => {
+                    const val = e.target.value
+                    setVendorPOMap(prev => ({ ...prev, [grp.vendorKey]: val }))
+                    if (vendorGroupsToCreate.length === 1) {
+                      setSupplierPONumber(val)
+                    }
+                  }}
+                  className="w-32 border border-amber-300 rounded px-1.5 py-0.5 font-mono font-bold text-amber-900 bg-white text-[11px]"
+                />
+                <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 font-semibold">
+                  {grp.items.length} item{grp.items.length > 1 ? 's' : ''}
+                </span>
+                <span className="font-mono text-slate-600">
+                  {currency} {grp.totalAmount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Line Items Table with MTC Attachment, Preview & Download */}
@@ -1628,10 +2226,10 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
         </div>
 
         <div className="overflow-x-auto max-h-[500px] overflow-y-auto">
-          <table className="w-full text-left text-xs border-collapse">
+          <table className="w-full min-w-max text-left text-xs border-collapse">
             <thead className="bg-slate-50 text-slate-600 text-[11px] font-semibold uppercase tracking-wider sticky top-0 z-10 border-b border-slate-200">
               <tr>
-                <th className="p-2.5 w-10 text-center">
+                <th className="p-2.5 w-10 min-w-[40px] text-center">
                   {(() => {
                     const eligible = poItems.filter(r => !r.inStock)
                     return (
@@ -1646,36 +2244,47 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
                     )
                   })()}
                 </th>
-                <th className="p-2.5 w-12 text-center">SL</th>
-                <th className="p-2.5 w-16">Item #</th>
-                <th className="p-2.5 min-w-[240px]">Description &amp; Specifications</th>
-                <th className="p-2.5 w-36">L-Code *</th>
-                <th className="p-2.5 w-24 text-center">Order Qty</th>
-                <th className="p-2.5 w-28 text-center">
+                <th className="p-2.5 w-12 min-w-[48px] text-center">SL</th>
+                <th className="p-2.5 w-16 min-w-[60px] text-center">Item #</th>
+                <th className="p-2.5 min-w-[260px]">Description &amp; Specifications</th>
+                <th className="p-2.5 min-w-[230px]">Vendor / Supplier</th>
+                <th className="p-2.5 min-w-[185px]">L-Code *</th>
+                <th className="p-2.5 min-w-[85px] text-center">Order Qty</th>
+                <th className="p-2.5 min-w-[115px] text-center">
                   PO Qty
                   <span className="block text-[9px] text-slate-400 font-normal normal-case">Split if partial</span>
                 </th>
-                <th className="p-2.5 w-24 text-right">
+                <th className="p-2.5 min-w-[105px] text-right">
                   Unit Price
                 </th>
-                <th className="p-2.5 w-24 text-right">Line Total</th>
-                <th className="p-2.5 w-28">Heat Number</th>
-                <th className="p-2.5 w-44 text-center">
+                <th className="p-2.5 min-w-[95px] text-right">Line Total</th>
+                <th className="p-2.5 min-w-[175px]">Heat Number</th>
+                <th className="p-2.5 min-w-[180px] text-center">
                   MTC Certificate (Preview &amp; Download)
                 </th>
-                <th className="p-2.5 w-28">Make / Mfr</th>
-                <th className="p-2.5 w-24">COO</th>
-                <th className="p-2.5 min-w-[140px]">PO Remarks</th>
+                <th className="p-2.5 min-w-[130px]">Make / Mfr</th>
+                <th className="p-2.5 min-w-[100px]">COO</th>
+                <th className="p-2.5 min-w-[170px]">PO Remarks</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {poItems.length === 0 ? (
                 <tr>
-                  <td colSpan={14} className="p-8 text-center text-slate-500">
+                  <td colSpan={15} className="p-8 text-center text-slate-500">
                     <div className="font-semibold text-slate-700 mb-1">No pending L-Code or Non-Stock items remaining for PO creation.</div>
-                    <div className="text-[11px]">
+                    <div className="text-[11px] mb-3">
                       In-stock items and items already included in a created Purchase Order are excluded automatically.
                     </div>
+                    {createdPOGroups.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setActiveSubTab('created_pos')}
+                        className="px-3.5 py-1.5 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer shadow-xs"
+                      >
+                        <ClipboardList className="h-3.5 w-3.5" />
+                        <span>View {createdPOGroups.length} Created Purchase Order{createdPOGroups.length > 1 ? 's' : ''}</span>
+                      </button>
+                    )}
                   </td>
                 </tr>
               ) : poItems.map(r => {
@@ -1683,9 +2292,15 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
                 const lCodeOptions = buildLCodeOptions(
                   db.getLocalPurchases(),
                   db.getLots(),
-                  `L-${(r.client_po_item_no || String(r.sl_no)).replace(/[^A-Za-z0-9]/g, '')}`
+                  `L-${(r.client_po_item_no || String(r.sl_no)).replace(/[^A-Za-z0-9]/g, '')}`,
+                  r.item_code
                 )
                 const isMissingLCode = !r.inStock && r.included && !r.l_code.trim()
+                const rowItemLabel = r.client_po_item_no || r.sl_no
+                const isRowCustomVendor = customVendorRowIds.has(r.id)
+                const resolvedGroup = r.included
+                  ? vendorGroupsToCreate.find(g => g.items.some(gi => gi.id === r.id))
+                  : undefined
 
                 return (
                   <tr
@@ -1725,32 +2340,99 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
                       )}
                     </td>
 
-                    {/* L-Code Selector (required for non-stock Local Purchase items) */}
+                    {/* Per-Item Vendor / Supplier Selector */}
                     <td className="p-2.5">
-                      {r.inStock ? (
-                        <span className="text-[10px] font-medium text-slate-400">Stock Item</span>
+                      <div className="space-y-1">
+                        <div className="flex items-center gap-1">
+                          {isRowCustomVendor ? (
+                            <input
+                              type="text"
+                              aria-label={`Vendor for item ${rowItemLabel}`}
+                              placeholder="Type vendor name..."
+                              value={r.vendorName}
+                              disabled={!r.included}
+                              onChange={e => handleUpdateItem(r.id, 'vendorName', e.target.value)}
+                              className="w-full border border-slate-300 rounded px-1.5 py-1 text-xs font-medium bg-white text-slate-900 disabled:bg-slate-100 disabled:text-slate-400"
+                            />
+                          ) : (
+                            <select
+                              aria-label={`Vendor for item ${rowItemLabel}`}
+                              value={r.vendorName}
+                              disabled={!r.included}
+                              onChange={e => handleUpdateItem(r.id, 'vendorName', e.target.value)}
+                              className="w-full border border-slate-300 rounded px-1.5 py-1 text-xs font-medium bg-white text-slate-900 disabled:bg-slate-100 disabled:text-slate-400"
+                            >
+                              <option value="">Default ({supplierName || 'Not Set'})</option>
+                              {allSuppliers.map((s, idx) => (
+                                <option key={idx} value={s}>{s}</option>
+                              ))}
+                              {r.vendorName && !allSuppliers.includes(r.vendorName) && (
+                                <option value={r.vendorName}>{r.vendorName}</option>
+                              )}
+                            </select>
+                          )}
+                          <button
+                            type="button"
+                            disabled={!r.included}
+                            onClick={() => {
+                              setCustomVendorRowIds(prev => {
+                                const next = new Set(prev)
+                                if (next.has(r.id)) next.delete(r.id)
+                                else next.add(r.id)
+                                return next
+                              })
+                            }}
+                            title={isRowCustomVendor ? 'Pick vendor from list' : 'Type custom vendor name'}
+                            className="px-1.5 py-1 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 text-[10px] font-semibold text-indigo-600 shrink-0 cursor-pointer disabled:opacity-40"
+                          >
+                            {isRowCustomVendor ? 'List' : 'Edit'}
+                          </button>
+                        </div>
+                        {resolvedGroup && (
+                          <div className="text-[10px] font-mono font-semibold text-amber-800">
+                            PO: {resolvedGroup.poNumber}
+                          </div>
+                        )}
+                      </div>
+                    </td>
+
+                    {/* L-Code Normal Text Field (enabled ONLY for local/non-stock items; disabled for stock items) */}
+                    <td className="p-2.5 min-w-[185px]">
+                      {r.inStock || !r.isLocal ? (
+                        <div className="space-y-1">
+                          <input
+                            type="text"
+                            aria-label={`L-Code for item ${r.client_po_item_no || r.sl_no}`}
+                            value=""
+                            placeholder="In Stock (N/A)"
+                            disabled
+                            title="In-stock item — L-Code disabled"
+                            className="w-full min-w-[165px] border-0 border-b border-slate-200 bg-transparent px-1 py-1 text-xs font-mono text-slate-400 cursor-not-allowed"
+                          />
+                          <span className="block text-[9px] font-medium text-slate-400">Stock Item</span>
+                        </div>
                       ) : (
                         <div className="space-y-1">
-                          <select
+                          <input
+                            type="text"
+                            list={`lcode-list-${r.id}`}
                             aria-label={`L-Code for item ${r.client_po_item_no || r.sl_no}`}
                             value={r.l_code}
                             disabled={!r.included}
+                            placeholder="Enter L-Code"
                             onChange={e => handleUpdateItem(r.id, 'l_code', e.target.value)}
-                            className={`w-full border rounded px-1.5 py-1 text-xs font-mono font-semibold bg-white disabled:bg-slate-100 disabled:text-slate-400 ${isMissingLCode
-                              ? 'border-rose-400 text-rose-900 bg-rose-50/50'
+                            className={`w-full min-w-[165px] px-1 py-1 text-xs font-mono font-semibold bg-transparent border-0 border-b focus:outline-none focus:bg-white focus:border-blue-500 disabled:text-slate-400 ${isMissingLCode
+                              ? 'border-rose-400 text-rose-900 bg-rose-50/40 rounded'
                               : 'border-slate-300 text-slate-900'
                               }`}
-                          >
-                            <option value="">-- Select L-Code --</option>
+                          />
+                          <datalist id={`lcode-list-${r.id}`}>
                             {lCodeOptions.map(opt => (
                               <option key={opt.code} value={opt.code}>
                                 {opt.label}
                               </option>
                             ))}
-                            {r.l_code && !lCodeOptions.some(o => o.code === r.l_code) && (
-                              <option value={r.l_code}>{r.l_code}</option>
-                            )}
-                          </select>
+                          </datalist>
                           {isMissingLCode && (
                             <span className="block text-[9px] font-semibold text-rose-600">
                               L-Code required
@@ -1809,6 +2491,7 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
                       <HeatNumberCombobox
                         value={r.heat_number}
                         description={r.description}
+                        itemCode={r.item_code}
                         extraLots={db.getMasterStockView()}
                         disabled={r.inStock || !r.included}
                         onChange={(heat, meta) => {
@@ -1924,13 +2607,21 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
         {/* Footer Summary Bar */}
         <div className="p-4 bg-slate-100 border-t border-slate-200 flex flex-col sm:flex-row justify-between items-center gap-3">
           <div className="flex items-center space-x-4 text-xs flex-wrap gap-y-1">
-            <span className="text-slate-600">
-              Supplier: <strong className="text-slate-900">{supplierName || 'Not Set'}</strong>
-            </span>
-            <span className="text-slate-300">|</span>
-            <span className="text-slate-600">
-              PO Number: <strong className="text-amber-900 font-mono">{supplierPONumber || 'Not Set'}</strong>
-            </span>
+            {vendorGroupsToCreate.length > 1 ? (
+              <span className="text-slate-700">
+                Vendors: <strong className="text-indigo-700">{vendorGroupsToCreate.length} POs</strong> ({vendorGroupsToCreate.map(g => `${g.supplierName}: ${g.items.length}`).join(' • ')})
+              </span>
+            ) : (
+              <>
+                <span className="text-slate-600">
+                  Supplier: <strong className="text-slate-900">{vendorGroupsToCreate[0]?.supplierName || supplierName || 'Not Set'}</strong>
+                </span>
+                <span className="text-slate-300">|</span>
+                <span className="text-slate-600">
+                  PO Number: <strong className="text-amber-900 font-mono">{vendorGroupsToCreate[0]?.poNumber || supplierPONumber || 'Not Set'}</strong>
+                </span>
+              </>
+            )}
             <span className="text-slate-300">|</span>
             <span className="text-slate-600">
               Active Items: <strong className="text-slate-900">{includedItems.length} lines</strong>
@@ -1948,7 +2639,7 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
               className="bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed text-white font-semibold text-xs px-4 py-2 rounded-md flex items-center space-x-1.5 shadow-sm transition-colors cursor-pointer"
             >
               <Plus className="h-3.5 w-3.5" />
-              <span>Create PO</span>
+              <span>{vendorGroupsToCreate.length > 1 ? `Create ${vendorGroupsToCreate.length} POs` : 'Create PO'}</span>
             </button>
             <button
               onClick={handleApplyToWorksheet}
@@ -2025,191 +2716,261 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
         </div>
       )}
 
-      {/* Create PO Pop-up Modal (displays only selected L-Code / Non-Stock items) */}
-      {isCreatePOModalOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Create PO Modal"
-          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4"
-        >
-          <div className="bg-white rounded-lg shadow-xl border border-slate-200 w-full max-w-5xl max-h-[88vh] flex flex-col overflow-hidden">
-            {/* Popup Header */}
-            <div className="px-5 py-3.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
-              <div className="flex items-center gap-2.5">
-                <ShoppingCart className="h-5 w-5 text-emerald-600" />
-                <div>
-                  <h3 className="text-sm font-semibold text-slate-900">
-                    Create Purchase Order — Selected Items ({includedItems.length})
-                  </h3>
-                  <p className="text-[11px] text-slate-500">
-                    Supplier: <strong className="text-slate-700">{supplierName || 'LOCAL PURCHASE'}</strong> &bull; PO #: <strong className="font-mono text-amber-800">{supplierPONumber || 'LP-PO'}</strong>
-                  </p>
+      {/* Create PO Pop-up Modal (displays selected L-Code / Non-Stock items grouped by Vendor) */}
+      {isCreatePOModalOpen && (() => {
+        const isMultiVendor = vendorGroupsToCreate.length > 1
+        const renderModalItemsTable = (itemsToShow: POItemRow[]) => (
+          <table className="w-full text-left text-xs border-collapse">
+            <thead className="bg-slate-50 text-slate-600 text-[11px] font-semibold uppercase tracking-wider border-b border-slate-200">
+              <tr>
+                <th className="p-2 w-12 text-center">SL</th>
+                <th className="p-2 w-16 text-center">Item #</th>
+                <th className="p-2 min-w-[210px]">Description</th>
+                <th className="p-2 min-w-[180px]">L-Code *</th>
+                <th className="p-2 w-24 text-center">PO Qty</th>
+                <th className="p-2 w-28 text-right">Supplier Unit Price ({currency})</th>
+                <th className="p-2 w-28 text-right">Line Purchase Total</th>
+                <th className="p-2 w-28 text-center">Action</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {itemsToShow.map(r => {
+                const lCodeOptions = buildLCodeOptions(
+                  db.getLocalPurchases(),
+                  db.getLots(),
+                  `L-${(r.client_po_item_no || String(r.sl_no)).replace(/[^A-Za-z0-9]/g, '')}`,
+                  r.item_code
+                )
+                const lineTotal = Math.round((r.poQty || 0) * (r.unitPrice || 0) * 100) / 100
+                return (
+                  <tr key={r.id} className="hover:bg-slate-50/70">
+                    <td className="p-2 text-center font-bold text-slate-700">{r.sl_no}</td>
+                    <td className="p-2 text-center font-mono">{r.client_po_item_no}</td>
+                    <td className="p-2 text-slate-800">{r.description}</td>
+                    <td className="p-2 min-w-[180px]">
+                      <input
+                        type="text"
+                        list={`popup-lcode-list-${r.id}`}
+                        aria-label={`Popup L-Code for item ${r.client_po_item_no || r.sl_no}`}
+                        value={r.l_code}
+                        placeholder="Enter L-Code"
+                        onChange={e => handleUpdateItem(r.id, 'l_code', e.target.value)}
+                        className="w-full min-w-[165px] px-1 py-1 text-xs font-mono font-semibold bg-transparent border-0 border-b border-slate-300 focus:outline-none focus:bg-white focus:border-blue-500 text-slate-900"
+                      />
+                      <datalist id={`popup-lcode-list-${r.id}`}>
+                        {lCodeOptions.map(opt => (
+                          <option key={opt.code} value={opt.code}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </datalist>
+                    </td>
+                    <td className="p-2 text-center">
+                      <input
+                        type="number"
+                        min="1"
+                        max={r.totalQty}
+                        aria-label={`Popup PO Qty for item ${r.client_po_item_no || r.sl_no}`}
+                        value={r.poQty}
+                        onChange={e =>
+                          handleUpdateItem(
+                            r.id,
+                            'poQty',
+                            Math.min(r.totalQty, Math.max(1, Number(e.target.value) || 1))
+                          )
+                        }
+                        className="w-16 border border-amber-300 rounded px-1.5 py-1 text-center font-bold text-xs bg-white"
+                      />
+                      <div className="text-[10px] text-slate-400">Pending: {r.totalQty} {r.uom}</div>
+                    </td>
+                    <td className="p-2 text-right">
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        aria-label={`Supplier Unit Price for item ${r.client_po_item_no || r.sl_no}`}
+                        value={r.unitPrice}
+                        onChange={e => handleUpdateItem(r.id, 'unitPrice', Math.max(0, Number(e.target.value) || 0))}
+                        className="w-24 border border-amber-300 rounded px-1.5 py-1 text-right font-mono font-bold text-xs bg-white"
+                      />
+                    </td>
+                    <td className="p-2 text-right font-mono font-bold text-slate-900">
+                      {currency} {lineTotal.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                    </td>
+                    <td className="p-2 text-center">
+                      <button
+                        type="button"
+                        onClick={() => handleToggleInclude(r.id)}
+                        aria-label={`Remove Item ${r.client_po_item_no || r.sl_no}`}
+                        className="px-2.5 py-1 rounded bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                        <span>Remove Item</span>
+                      </button>
+                    </td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+        )
+
+        return (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Create PO Modal"
+            className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4"
+          >
+            <div className="bg-white rounded-lg shadow-xl border border-slate-200 w-full max-w-5xl max-h-[88vh] flex flex-col overflow-hidden">
+              {/* Popup Header */}
+              <div className="px-5 py-3.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+                <div className="flex items-center gap-2.5">
+                  <ShoppingCart className="h-5 w-5 text-emerald-600" />
+                  <div>
+                    <h3 className="text-sm font-semibold text-slate-900">
+                      {isMultiVendor
+                        ? `Create ${vendorGroupsToCreate.length} Purchase Orders — ${includedItems.length} Selected Items`
+                        : `Create Purchase Order — Selected Items (${includedItems.length})`}
+                    </h3>
+                    <p className="text-[11px] text-slate-500">
+                      {isMultiVendor ? (
+                        <>Splitting automatically into <strong className="text-indigo-700">{vendorGroupsToCreate.length} separate vendor POs</strong></>
+                      ) : (
+                        <>
+                          Supplier: <strong className="text-slate-700">{vendorGroupsToCreate[0]?.supplierName || supplierName || 'LOCAL PURCHASE'}</strong> &bull; PO #: <strong className="font-mono text-amber-800">{vendorGroupsToCreate[0]?.poNumber || supplierPONumber || 'LP-PO'}</strong>
+                        </>
+                      )}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setIsCreatePOModalOpen(false)}
+                    className="px-3 py-1.5 rounded-md bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Plus className="h-3.5 w-3.5 text-blue-600" />
+                    <span>Add More Items</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setIsCreatePOModalOpen(false)}
+                    aria-label="Close Create PO Modal"
+                    className="p-1.5 rounded-md bg-white border border-slate-200 hover:bg-slate-100 text-slate-500 hover:text-slate-700 cursor-pointer"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
                 </div>
               </div>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setIsCreatePOModalOpen(false)}
-                  className="px-3 py-1.5 rounded-md bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Plus className="h-3.5 w-3.5 text-blue-600" />
-                  <span>Add More Items</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setIsCreatePOModalOpen(false)}
-                  aria-label="Close Create PO Modal"
-                  className="p-1.5 rounded-md bg-white border border-slate-200 hover:bg-slate-100 text-slate-500 hover:text-slate-700 cursor-pointer"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-            </div>
 
-            {/* Popup Body: Selected Items + Supplier Unit Price Costing */}
-            <div className="flex-1 overflow-auto p-4">
-              {includedItems.length === 0 ? (
-                <div className="py-10 text-center text-slate-500 text-xs">
-                  No items selected. Click <strong>Add More Items</strong> to select pending L-Code or Non-Stock items.
+              {/* Popup Body: Selected Items + Supplier Unit Price Costing */}
+              <div className="flex-1 overflow-auto p-4 space-y-4">
+                {includedItems.length === 0 ? (
+                  <div className="py-10 text-center text-slate-500 text-xs">
+                    No items selected. Click <strong>Add More Items</strong> to select pending L-Code or Non-Stock items.
+                  </div>
+                ) : isMultiVendor ? (
+                  vendorGroupsToCreate.map((grp, gIdx) => (
+                    <div key={grp.vendorKey} className="border border-slate-200 rounded-lg overflow-hidden shadow-xs">
+                      <div className="px-3.5 py-2.5 bg-indigo-50/70 border-b border-indigo-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="px-2 py-0.5 rounded bg-indigo-600 text-white font-bold text-[10px]">
+                            PO #{gIdx + 1}
+                          </span>
+                          <Building className="h-3.5 w-3.5 text-emerald-600" />
+                          <strong className="text-slate-900">{grp.supplierName}</strong>
+                          <span className="text-slate-400">&bull;</span>
+                          <label className="inline-flex items-center gap-1 text-[11px] text-slate-600">
+                            <span>PO #:</span>
+                            <input
+                              type="text"
+                              aria-label={`Modal PO Number for ${grp.supplierName}`}
+                              value={vendorPOMap[grp.vendorKey] ?? grp.poNumber}
+                              onChange={e => setVendorPOMap(prev => ({ ...prev, [grp.vendorKey]: e.target.value }))}
+                              className="w-36 border border-amber-300 rounded px-2 py-0.5 font-mono font-bold text-amber-900 bg-white text-xs"
+                            />
+                          </label>
+                          <span className="px-2 py-0.5 rounded-full bg-white border border-slate-200 text-slate-700 font-semibold text-[10px]">
+                            {grp.items.length} item(s) &bull; {grp.totalQty} Qty
+                          </span>
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono font-bold text-emerald-700">
+                            {currency} {grp.totalAmount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => handleExportPOExcel(grp.vendorKey)}
+                            disabled={isExporting}
+                            className="px-2 py-1 rounded bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 text-[11px] font-semibold cursor-pointer"
+                          >
+                            Export .xlsx
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => commitPurchaseOrder(true, grp.vendorKey)}
+                            className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold cursor-pointer"
+                          >
+                            Create This PO
+                          </button>
+                        </div>
+                      </div>
+                      {renderModalItemsTable(grp.items)}
+                    </div>
+                  ))
+                ) : (
+                  renderModalItemsTable(includedItems)
+                )}
+              </div>
+
+              {/* Popup Footer: Total Purchase Value & Actions */}
+              <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3 text-xs">
+                <div className="flex items-center gap-4">
+                  <span className="text-slate-600">
+                    Selected Lines: <strong className="text-slate-900">{includedItems.length}</strong> &bull; Total Qty: <strong className="text-slate-900">{totalPOQty}</strong>
+                  </span>
+                  <span className="text-sm font-semibold text-slate-900 tabular-nums">
+                    Total Purchase Value: <span className="font-mono text-emerald-700">{currency} {totalPOAmount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
+                  </span>
                 </div>
-              ) : (
-                <table className="w-full text-left text-xs border-collapse">
-                  <thead className="bg-slate-50 text-slate-600 text-[11px] font-semibold uppercase tracking-wider border-b border-slate-200">
-                    <tr>
-                      <th className="p-2 w-12 text-center">SL</th>
-                      <th className="p-2 w-16 text-center">Item #</th>
-                      <th className="p-2 min-w-[210px]">Description</th>
-                      <th className="p-2 w-36">L-Code *</th>
-                      <th className="p-2 w-24 text-center">PO Qty</th>
-                      <th className="p-2 w-28 text-right">Supplier Unit Price ({currency})</th>
-                      <th className="p-2 w-28 text-right">Line Purchase Total</th>
-                      <th className="p-2 w-28 text-center">Action</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {includedItems.map(r => {
-                      const lCodeOptions = buildLCodeOptions(
-                        db.getLocalPurchases(),
-                        db.getLots(),
-                        `L-${(r.client_po_item_no || String(r.sl_no)).replace(/[^A-Za-z0-9]/g, '')}`
-                      )
-                      const lineTotal = Math.round((r.poQty || 0) * (r.unitPrice || 0) * 100) / 100
-                      return (
-                        <tr key={r.id} className="hover:bg-slate-50/70">
-                          <td className="p-2 text-center font-bold text-slate-700">{r.sl_no}</td>
-                          <td className="p-2 text-center font-mono">{r.client_po_item_no}</td>
-                          <td className="p-2 text-slate-800">{r.description}</td>
-                          <td className="p-2">
-                            <select
-                              aria-label={`Popup L-Code for item ${r.client_po_item_no || r.sl_no}`}
-                              value={r.l_code}
-                              onChange={e => handleUpdateItem(r.id, 'l_code', e.target.value)}
-                              className="w-full border border-slate-300 rounded px-1.5 py-1 text-xs font-mono font-semibold bg-white text-slate-900"
-                            >
-                              <option value="">-- Select L-Code --</option>
-                              {lCodeOptions.map(opt => (
-                                <option key={opt.code} value={opt.code}>
-                                  {opt.label}
-                                </option>
-                              ))}
-                              {r.l_code && !lCodeOptions.some(o => o.code === r.l_code) && (
-                                <option value={r.l_code}>{r.l_code}</option>
-                              )}
-                            </select>
-                          </td>
-                          <td className="p-2 text-center">
-                            <input
-                              type="number"
-                              min="1"
-                              max={r.totalQty}
-                              aria-label={`Popup PO Qty for item ${r.client_po_item_no || r.sl_no}`}
-                              value={r.poQty}
-                              onChange={e =>
-                                handleUpdateItem(
-                                  r.id,
-                                  'poQty',
-                                  Math.min(r.totalQty, Math.max(1, Number(e.target.value) || 1))
-                                )
-                              }
-                              className="w-16 border border-amber-300 rounded px-1.5 py-1 text-center font-bold text-xs bg-white"
-                            />
-                            <div className="text-[10px] text-slate-400">Pending: {r.totalQty} {r.uom}</div>
-                          </td>
-                          <td className="p-2 text-right">
-                            <input
-                              type="number"
-                              step="0.01"
-                              min="0"
-                              aria-label={`Supplier Unit Price for item ${r.client_po_item_no || r.sl_no}`}
-                              value={r.unitPrice}
-                              onChange={e => handleUpdateItem(r.id, 'unitPrice', Math.max(0, Number(e.target.value) || 0))}
-                              className="w-24 border border-amber-300 rounded px-1.5 py-1 text-right font-mono font-bold text-xs bg-white"
-                            />
-                          </td>
-                          <td className="p-2 text-right font-mono font-bold text-slate-900">
-                            {currency} {lineTotal.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                          </td>
-                          <td className="p-2 text-center">
-                            <button
-                              type="button"
-                              onClick={() => handleToggleInclude(r.id)}
-                              aria-label={`Remove Item ${r.client_po_item_no || r.sl_no}`}
-                              className="px-2.5 py-1 rounded bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
-                            >
-                              <Trash2 className="h-3 w-3" />
-                              <span>Remove Item</span>
-                            </button>
-                          </td>
-                        </tr>
-                      )
-                    })}
-                  </tbody>
-                </table>
-              )}
-            </div>
 
-            {/* Popup Footer: Total Purchase Value & Actions */}
-            <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3 text-xs">
-              <div className="flex items-center gap-4">
-                <span className="text-slate-600">
-                  Selected Lines: <strong className="text-slate-900">{includedItems.length}</strong> &bull; Total Qty: <strong className="text-slate-900">{totalPOQty}</strong>
-                </span>
-                <span className="text-sm font-semibold text-slate-900 tabular-nums">
-                  Total Purchase Value: <span className="font-mono text-emerald-700">{currency} {totalPOAmount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
-                </span>
-              </div>
-
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setIsCreatePOModalOpen(false)}
-                  className="px-3 py-2 rounded-md bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 font-semibold cursor-pointer"
-                >
-                  Add More Items
-                </button>
-                <button
-                  type="button"
-                  onClick={handleExportPOExcel}
-                  disabled={isExporting || includedItems.length === 0}
-                  className="px-3 py-2 rounded-md bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 font-semibold disabled:opacity-50 cursor-pointer"
-                >
-                  Supplier PO (.xlsx)
-                </button>
-                <button
-                  type="button"
-                  onClick={handleFinalizeCreatePO}
-                  disabled={includedItems.length === 0}
-                  className="px-4 py-2 rounded-md bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-semibold flex items-center gap-1.5 shadow-sm cursor-pointer"
-                >
-                  <Check className="h-3.5 w-3.5" />
-                  <span>Confirm &amp; Create PO</span>
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setIsCreatePOModalOpen(false)}
+                    className="px-3 py-2 rounded-md bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 font-semibold cursor-pointer"
+                  >
+                    Add More Items
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleExportPOExcel()}
+                    disabled={isExporting || includedItems.length === 0}
+                    className="px-3 py-2 rounded-md bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 font-semibold disabled:opacity-50 cursor-pointer"
+                  >
+                    {isMultiVendor ? `Export ${vendorGroupsToCreate.length} POs (.xlsx)` : 'Supplier PO (.xlsx)'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleFinalizeCreatePO}
+                    disabled={includedItems.length === 0}
+                    className="px-4 py-2 rounded-md bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-semibold flex items-center gap-1.5 shadow-sm cursor-pointer"
+                  >
+                    <Check className="h-3.5 w-3.5" />
+                    <span>
+                      {isMultiVendor
+                        ? `Confirm & Create ${vendorGroupsToCreate.length} POs`
+                        : 'Confirm & Create PO'}
+                    </span>
+                  </button>
+                </div>
               </div>
             </div>
           </div>
-        </div>
-      )}
+        )
+      })()}
 
       {/* Embedded Certificate Preview Modal */}
       {previewModalItem && (

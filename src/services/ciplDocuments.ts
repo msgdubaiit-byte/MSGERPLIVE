@@ -39,6 +39,7 @@ export interface CIPLDocumentPayload {
   paymentTerms?: string
   template: CIPLTemplateId
   labelTemplate: PackingLabelTemplateId
+  discount?: number
   items: SourcingLineItem[]
   packages: CIPLPackageConfig[]
 }
@@ -134,6 +135,8 @@ export function computeCIPLPackageSummaries(payload: CIPLDocumentPayload): {
   totalPieces: number
   totalNetWeightKg: number
   totalGrossWeightKg: number
+  subtotalAmount: number
+  discount: number
   totalAmount: number
   totalPackages: number
 } {
@@ -222,12 +225,16 @@ export function computeCIPLPackageSummaries(payload: CIPLDocumentPayload): {
   })
 
   const nonEmptyOrAll = summaries.filter(s => s.items.length > 0).length > 0 ? summaries : summaries
+  const subtotalAmount = Math.round(summaries.reduce((s, p) => s + p.totalValue, 0) * 100) / 100
+  const discount = Math.max(0, Math.round((payload.discount || 0) * 100) / 100)
   return {
     packages: nonEmptyOrAll,
     totalPieces: Math.round(summaries.reduce((s, p) => s + p.totalPieces, 0) * 100) / 100,
     totalNetWeightKg: Math.round(summaries.reduce((s, p) => s + p.netWeightKg, 0) * 100) / 100,
     totalGrossWeightKg: Math.round(summaries.reduce((s, p) => s + p.grossWeightKg, 0) * 100) / 100,
-    totalAmount: Math.round(summaries.reduce((s, p) => s + p.totalValue, 0) * 100) / 100,
+    subtotalAmount,
+    discount,
+    totalAmount: Math.max(0, Math.round((subtotalAmount - discount) * 100) / 100),
     totalPackages: summaries.filter(s => s.items.length > 0).length || summaries.length,
   }
 }
@@ -296,6 +303,21 @@ export async function generateCIPLCustomWorkbook(payload: CIPLDocumentPayload): 
     }
     rowInv++
   })
+
+  if (summary.discount > 0) {
+    const subRow = wsInv.getRow(rowInv + 1)
+    subRow.getCell(2).value = 'SUB TOTAL'
+    subRow.getCell(2).font = { name: 'Arial', size: 9, bold: true }
+    subRow.getCell(8).value = summary.subtotalAmount
+    subRow.getCell(8).font = { name: 'Arial', size: 9, bold: true }
+
+    const discRow = wsInv.getRow(rowInv + 2)
+    discRow.getCell(2).value = 'LESS: CUSTOMER DISCOUNT'
+    discRow.getCell(2).font = { name: 'Arial', size: 9, bold: true }
+    discRow.getCell(8).value = -summary.discount
+    discRow.getCell(8).font = { name: 'Arial', size: 9, bold: true }
+    rowInv += 2
+  }
 
   const totInvRow = wsInv.getRow(rowInv + 1)
   totInvRow.getCell(2).value = `TOTAL (${summary.totalPackages} PACKAGES | NET ${summary.totalNetWeightKg.toFixed(2)} KG | GROSS ${summary.totalGrossWeightKg.toFixed(2)} KG)`
@@ -432,6 +454,13 @@ export async function generateCIPLPdfBytes(payload: CIPLDocumentPayload): Promis
   })
 
   y -= 8
+  if (summary.discount > 0) {
+    page.drawText(
+      sanitizeWinAnsi(`SUB TOTAL: ${payload.currency} ${summary.subtotalAmount.toFixed(2)}  |  LESS DISCOUNT: -${payload.currency} ${summary.discount.toFixed(2)}`),
+      { x: 42, y, size: 8.5, font: fontBold, color: rgb(0.3, 0.35, 0.42) }
+    )
+    y -= 13
+  }
   page.drawText(
     sanitizeWinAnsi(`INVOICE TOTAL: ${payload.currency} ${summary.totalAmount.toFixed(2)}  |  TOTAL PCS: ${summary.totalPieces}  |  NET: ${summary.totalNetWeightKg.toFixed(2)} KG  |  GROSS: ${summary.totalGrossWeightKg.toFixed(2)} KG`),
     { x: 42, y, size: 9, font: fontBold, color: rgb(0.05, 0.14, 0.27) }

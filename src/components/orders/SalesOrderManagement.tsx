@@ -124,6 +124,7 @@ export const SalesOrderManagement: React.FC<SalesOrderManagementProps> = ({
     poNumber: string
     soNumber?: string
     deliveryDate: string
+    discount?: number
     items: {
       position?: number
       clientPoItemNo?: string
@@ -467,6 +468,7 @@ export const SalesOrderManagement: React.FC<SalesOrderManagementProps> = ({
       po_number: pdfParsedData.poNumber || 'PO-PDF',
       so_number: pdfParsedData.soNumber,
       required_delivery_date: pdfParsedData.deliveryDate || new Date(Date.now() + 14 * 86400000).toISOString().substring(0, 10),
+      discount: pdfParsedData.discount,
       items: sortedItems.map(it => ({
         item_code: it.itemCode,
         item_description: it.itemDescription || `${it.itemCode} Oilfield Material`,

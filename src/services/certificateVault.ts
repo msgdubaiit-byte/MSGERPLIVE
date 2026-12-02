@@ -1,6 +1,12 @@
 // Certificate Vault & Raw Byte Storage for MSG Oilfield Equipment Trading LLC
 // Guarantees zero alteration, 100% byte-for-byte preservation of authentic supplier PDFs from ZIP files.
-import { autoDetectMake, autoDetectCountryOfOrigin } from './sourcingEngine'
+import {
+  autoDetectMake,
+  autoDetectCountryOfOrigin,
+  extractNormalizedSize,
+  areItemSpecsCompatible,
+} from './sourcingEngine'
+export { extractNormalizedSize } from './sourcingEngine'
 
 export interface StoredCertificateEntry {
   bytes: Uint8Array
@@ -347,88 +353,6 @@ export function hasAvailableMtcForItem(
   return false
 }
 
-const DN_TO_INCH: Record<string, string> = {
-  '15': '0.5',
-  '20': '0.75',
-  '25': '1',
-  '30': '1.25',
-  '32': '1.25',
-  '40': '1.5',
-  '50': '2',
-  '65': '2.5',
-  '80': '3',
-  '100': '4',
-  '125': '5',
-  '150': '6',
-  '200': '8',
-  '250': '10',
-  '300': '12',
-  '350': '14',
-  '400': '16',
-  '450': '18',
-  '500': '20',
-  '600': '24',
-}
-
-const VALID_NPS_SIZES = new Set([
-  '0.25', '0.375', '0.5', '0.75', '1', '1.25', '1.5', '2', '2.5', '3',
-  '3.5', '4', '5', '6', '8', '10', '12', '14', '16', '18', '20', '24',
-])
-
-function normalizeSizeNumber(raw: string): string {
-  const s = raw.trim()
-  if (s === '1.12') return '1.5'
-  if (s.includes('.')) {
-    return s.replace(/0+$/, '').replace(/\.$/, '')
-  }
-  return s
-}
-
-export function extractNormalizedSize(text?: string | null): string | null {
-  if (!text) return null
-  let t = String(text).toUpperCase()
-  t = t.replace(/\b(\d+)\s*[-\s]\s*1\/2\b/g, (_m, w) => String(parseInt(w, 10) + 0.5))
-  t = t.replace(/\b(\d+)\s*[-\s]\s*1\/4\b/g, (_m, w) => String(parseInt(w, 10) + 0.25))
-  t = t.replace(/\b(\d+)\s*[-\s]\s*3\/4\b/g, (_m, w) => String(parseInt(w, 10) + 0.75))
-  t = t.replace(/3\/4/g, '0.75').replace(/1\/2/g, '0.5').replace(/1\/4/g, '0.25').replace(/3\/8/g, '0.375')
-  // Strip leading item index prefixes like "56-CONC..." or "1-ELBOW..."
-  t = t.replace(/^\s*\d+\s*-\s*/, '')
-  // Strip embedded heat refs, pressure classes, standards, schedules, angles, and quantities
-  t = t.replace(/\b(?:HN|HEAT|HT)\s*[-:#]?\s*(?:NO\.?\s*)?[A-Z0-9-]+\b/g, ' ')
-  t = t.replace(/\b(?:150|300|600|900|1500|2500|3000|6000|9001500)\s*(?:#|LBS?)\b/g, ' ')
-  t = t.replace(/\bCL\.?\s*(?:150|300|600|900|1500|2500|3000)\b/g, ' ')
-  t = t.replace(/\b(?:B16\.\d+|SP-\d+|A105N?|SA\s*105N?|A234|A420|A860|WPL6|WPHY\d+|SS316L?|WPB)\b/g, ' ')
-  t = t.replace(/\b(?:SCH\.?\s*\d+[A-Z]*|S\.?\d+[A-Z]*|90\s*DEG|45\s*DEG|180\s*DEG|90EL|45EL)\b/g, ' ')
-  t = t.replace(/\(QTY-\d+\)|\bQTY[-\s]*\d+\b|\(\d+NOS\)/g, ' ')
-  t = t.replace(/\bDN\s*(\d+)\b/g, (_m, dn) => ` ${DN_TO_INCH[dn] || dn}IN `)
-
-  // 2-dimension reducer / reducing tee sizes (e.g. 4 x 2, 1" x 1/2")
-  const twoDim = t.match(/(\d+(?:\.\d+)?)\s*(?:["\u201d']|''|IN(?:CH)?)?\s*[X\u00d7]\s*(\d+(?:\.\d+)?)\s*(?:["\u201d']|''|IN(?:CH)?)?/)
-  if (twoDim) {
-    const a = normalizeSizeNumber(twoDim[1])
-    const b = normalizeSizeNumber(twoDim[2])
-    if (VALID_NPS_SIZES.has(a) && VALID_NPS_SIZES.has(b)) {
-      return `${a}x${b}`
-    }
-  }
-
-  // Single explicit inch size (e.g. 0.5", 2 INCH, 6IN)
-  const explicitInch = t.match(/\b(\d+(?:\.\d+)?)\s*(?:["\u201d']|''|IN(?:CH)?\b)/)
-  if (explicitInch) {
-    const n = normalizeSizeNumber(explicitInch[1])
-    if (VALID_NPS_SIZES.has(n)) return n
-  }
-
-  // Standalone nominal pipe size token
-  const tokens = t.match(/(?<![A-Z0-9.])(\d+(?:\.\d+)?)(?![A-Z0-9.])/g) || []
-  for (const tok of tokens) {
-    const n = normalizeSizeNumber(tok)
-    if (VALID_NPS_SIZES.has(n)) return n
-  }
-
-  return null
-}
-
 export function extractYomFromFilename(fileName?: string | null): number | undefined {
   if (!fileName) return undefined
   const mTrail = fileName.match(/[-_\s](20[12]\d)(?:\.pdf)?$/i)
@@ -500,6 +424,7 @@ export interface VaultHeatOption {
   label: string
   isBenkan: boolean
   matched?: boolean
+  excelMatched?: boolean
   size?: string
   sizeMatched?: boolean
   stockQty?: number
@@ -528,32 +453,106 @@ export interface ExtraLotOptionInput {
 export async function getAllVaultHeatOptions(
   itemDescription?: string,
   extraLots?: ExtraLotOptionInput[],
-  mtcs?: { heat_number?: string; certificate_reference?: string; yom?: number; supplier_name?: string }[]
+  mtcs?: { heat_number?: string; certificate_reference?: string; yom?: number; supplier_name?: string }[],
+  itemCode?: string
 ): Promise<VaultHeatOption[]> {
   const manifest = await getVaultManifest()
   const options: VaultHeatOption[] = []
   const seenKeys = new Set<string>()
-  const itemSize = extractNormalizedSize(itemDescription)
+  const itemSpecQuery = [itemCode, itemDescription].filter(Boolean).join(' ').trim()
+  const itemSize = extractNormalizedSize(itemDescription || itemCode)
+  const cleanItemCode = (itemCode || '').trim().toUpperCase()
+  const hasSpecificItemCode = Boolean(
+    cleanItemCode &&
+    cleanItemCode !== 'GENERIC-ITEM' &&
+    !cleanItemCode.startsWith('ITEM-')
+  )
 
-  const descWords = itemDescription
-    ? itemDescription
-      .toUpperCase()
-      .split(/[^A-Z0-9]+/)
-      .filter(w => w.length >= 2 && !['THE', 'FOR', 'AND', 'WITH', 'DEG', 'INCH'].includes(w))
-    : []
-
-  const findMatchingLot = (heat: string, fileSize: string | null) => {
-    if (!extraLots || extraLots.length === 0) return undefined
-    const heatUpper = heat.toUpperCase()
-    const matches = extraLots.filter(l => (l.heat_number || '').trim().toUpperCase() === heatUpper)
-    if (matches.length === 0) return undefined
-    if (fileSize) {
-      const sizeMatch = matches.find(l => (l.size || extractNormalizedSize(l.item_description)) === fileSize)
-      if (sizeMatch) return sizeMatch
+  const doesLotMatchTargetItem = (lot: ExtraLotOptionInput): boolean => {
+    const lotCode = (lot.item_code || '').trim().toUpperCase()
+    if (hasSpecificItemCode && lotCode && lotCode === cleanItemCode) {
+      return true
     }
-    return matches[0]
+    const lotSpec = [lotCode, lot.item_description, lot.size].filter(Boolean).join(' ').trim()
+    if (itemSpecQuery && lotSpec) {
+      return areItemSpecsCompatible(itemSpecQuery, lotSpec)
+    }
+    return false
   }
 
+  const matchingLots = (extraLots || []).filter(l => (l.heat_number || '').trim() && doesLotMatchTargetItem(l))
+
+  const findMatchingExcelLot = (heat: string) => {
+    if (matchingLots.length === 0) return undefined
+    const heatUpper = heat.toUpperCase()
+    return matchingLots.find(l => (l.heat_number || '').trim().toUpperCase() === heatUpper)
+  }
+
+  const findManifestCertForHeat = (heat: string) => {
+    const heatUpper = heat.toUpperCase()
+    const cleanHeat = heatUpper.replace(/[^A-Z0-9]/g, '')
+    const candidates = manifest.filter(m => {
+      const mHeat = (m.heatNumber || '').trim().toUpperCase()
+      if (mHeat === heatUpper) return true
+      if (cleanHeat.length >= 4 && mHeat.replace(/[^A-Z0-9]/g, '') === cleanHeat) return true
+      return false
+    })
+    if (candidates.length === 0) return undefined
+    if (itemSpecQuery) {
+      const specMatch = candidates.find(m => areItemSpecsCompatible(itemSpecQuery, m.fileName))
+      if (specMatch) return specMatch
+    }
+    if (itemSize) {
+      const sizeMatch = candidates.find(m => extractNormalizedSize(m.fileName) === itemSize)
+      if (sizeMatch) return sizeMatch
+    }
+    return candidates[0]
+  }
+
+  // 1. Add all heat numbers mapped in Excel / Master Stock against this specific item first
+  for (const lot of matchingLots) {
+    const rawHeat = (lot.heat_number || '').trim()
+    if (!rawHeat) continue
+
+    const manifestCert = findManifestCertForHeat(rawHeat)
+    const matchingMtc = mtcs?.find(x => (x.heat_number || '').trim().toUpperCase() === rawHeat.toUpperCase())
+    const fileName = lot.mtc_ref || lot.certificate_number || matchingMtc?.certificate_reference || manifestCert?.fileName || ''
+    const dedupeKey = `${rawHeat.toUpperCase()}|${fileName.toLowerCase()}`
+    if (seenKeys.has(dedupeKey)) continue
+    seenKeys.add(dedupeKey)
+
+    const lotSize = (lot.size && extractNormalizedSize(lot.size)) || extractNormalizedSize(lot.item_description) || itemSize || undefined
+    const stockQty = lot.available_qty ?? lot.physical_qty ?? lot.received_qty
+    const certQty = manifestCert ? extractCertQtyFromFilename(manifestCert.fileName) : undefined
+    const yom =
+      (lot.yom && lot.yom > 0 ? lot.yom : undefined) ??
+      (matchingMtc?.yom && matchingMtc.yom > 0 ? matchingMtc.yom : undefined) ??
+      (manifestCert ? extractYomFromFilename(manifestCert.fileName) : undefined)
+    const { make, countryOfOrigin, isBenkan } = detectMakeAndOrigin(
+      `${fileName} ${lot.item_description || ''}`,
+      rawHeat,
+      lot.supplier_name || matchingMtc?.supplier_name,
+      lot.make
+    )
+
+    options.push({
+      heatNumber: rawHeat,
+      fileName,
+      label: `${rawHeat} — ${lot.item_description || lot.item_code || lot.lot_no || 'Excel Stock'}`,
+      isBenkan,
+      matched: true,
+      excelMatched: true,
+      size: lotSize,
+      sizeMatched: true,
+      stockQty,
+      certQty,
+      yom,
+      make,
+      countryOfOrigin,
+    })
+  }
+
+  // 2. Include vault manifest certificates (flagged strictly with spec/size compatibility for optional fallback browsing)
   for (const m of manifest) {
     const rawHeat = (m.heatNumber || '').trim()
     if (!rawHeat) continue
@@ -561,16 +560,11 @@ export async function getAllVaultHeatOptions(
     if (seenKeys.has(dedupeKey)) continue
     seenKeys.add(dedupeKey)
 
-    const upperFile = m.fileName.toUpperCase()
     const fileSize = extractNormalizedSize(m.fileName)
-    const sizeMatched = Boolean(itemSize && fileSize && fileSize === itemSize)
+    const specCompatible = Boolean(itemSpecQuery && areItemSpecsCompatible(itemSpecQuery, m.fileName))
+    const sizeMatched = Boolean(itemSize && fileSize && fileSize === itemSize && (!itemDescription || specCompatible))
 
-    let matchCount = 0
-    for (const w of descWords) {
-      if (upperFile.includes(w)) matchCount++
-    }
-
-    const matchingLot = findMatchingLot(rawHeat, fileSize)
+    const matchingLot = findMatchingExcelLot(rawHeat)
     const matchingMtc = mtcs?.find(x => (x.heat_number || '').trim().toUpperCase() === rawHeat.toUpperCase())
     const stockQty = matchingLot
       ? (matchingLot.available_qty ?? matchingLot.physical_qty ?? matchingLot.received_qty)
@@ -596,9 +590,10 @@ export async function getAllVaultHeatOptions(
       fileName: m.fileName,
       label: displayLabel,
       isBenkan,
-      matched: sizeMatched || matchCount > 0,
+      matched: Boolean(matchingLot || specCompatible),
+      excelMatched: Boolean(matchingLot),
       size: fileSize || undefined,
-      sizeMatched,
+      sizeMatched: Boolean(matchingLot || specCompatible || sizeMatched),
       stockQty,
       certQty,
       yom,
@@ -607,51 +602,10 @@ export async function getAllVaultHeatOptions(
     })
   }
 
-  // Include inventory lots (including lots whose heat is not in manifest.json)
-  if (extraLots && extraLots.length > 0) {
-    for (const lot of extraLots) {
-      const rawHeat = (lot.heat_number || '').trim()
-      if (!rawHeat) continue
-      const existingForHeat = options.some(o => o.heatNumber.toUpperCase() === rawHeat.toUpperCase())
-      if (existingForHeat) continue
-
-      const lotSize = (lot.size && extractNormalizedSize(lot.size)) || extractNormalizedSize(lot.item_description)
-      const sizeMatched = Boolean(itemSize && lotSize && lotSize === itemSize)
-      const matchingMtc = mtcs?.find(x => (x.heat_number || '').trim().toUpperCase() === rawHeat.toUpperCase())
-      const fileName = lot.mtc_ref || lot.certificate_number || matchingMtc?.certificate_reference || ''
-      const dedupeKey = `${rawHeat.toUpperCase()}|${fileName.toLowerCase()}`
-      if (seenKeys.has(dedupeKey)) continue
-      seenKeys.add(dedupeKey)
-
-      const stockQty = lot.available_qty ?? lot.physical_qty ?? lot.received_qty
-      const yom =
-        (lot.yom && lot.yom > 0 ? lot.yom : undefined) ??
-        (matchingMtc?.yom && matchingMtc.yom > 0 ? matchingMtc.yom : undefined)
-      const { make, countryOfOrigin, isBenkan } = detectMakeAndOrigin(
-        `${fileName} ${lot.item_description || ''}`,
-        rawHeat,
-        lot.supplier_name || matchingMtc?.supplier_name,
-        lot.make
-      )
-
-      options.push({
-        heatNumber: rawHeat,
-        fileName,
-        label: `${rawHeat} — Lot: ${lot.lot_no || lot.item_code || 'Stock'}`,
-        isBenkan,
-        matched: sizeMatched,
-        size: lotSize || undefined,
-        sizeMatched,
-        stockQty,
-        yom,
-        make,
-        countryOfOrigin,
-      })
-    }
-  }
-
-  // Sort: Size-matched first, then in-stock (>0), then keyword matched, then Benkan, then alphabetical
+  // Sort: Excel-matched for this item first, then in-stock (>0), then spec-matched, then Benkan, then alphabetical
   options.sort((a, b) => {
+    if (a.excelMatched && !b.excelMatched) return -1
+    if (!a.excelMatched && b.excelMatched) return 1
     if (a.sizeMatched && !b.sizeMatched) return -1
     if (!a.sizeMatched && b.sizeMatched) return 1
     const aHasStock = (a.stockQty ?? 0) > 0

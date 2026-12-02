@@ -2,11 +2,14 @@ import '@testing-library/jest-dom/vitest'
 import React from 'react'
 import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { render, screen, waitFor, fireEvent } from '@testing-library/react'
+import { PDFDocument, PDFName } from 'pdf-lib'
 import App from '../App'
 import { AuthProvider } from '../context/AuthContext'
 import { setAuthToken, clearAuthToken } from '../services/api'
 import { db } from '../services/db'
-import type { SourcingWorksheetData } from '../services/sourcingEngine'
+import { isItemAvailableInStock, type SourcingWorksheetData } from '../services/sourcingEngine'
+import { parseCustomerSOPDF } from '../services/pdfEngine'
+import { HeatNumberCombobox } from '../components/sourcing/HeatNumberCombobox'
 import {
   registerUploadedCertificate,
   uploadedCertificatesCache,
@@ -45,6 +48,7 @@ import { VipAdminCustomizerModal } from '../components/admin/VipAdminCustomizerM
 import { InPageCertificateTab } from '../components/sourcing/InPageCertificateTab'
 import { InPagePurchaseOrderTab } from '../components/sourcing/InPagePurchaseOrderTab'
 import { InPageCIPLTab } from '../components/sourcing/InPageCIPLTab'
+import { LocalPurchaseAllocationModal } from '../components/sourcing/LocalPurchaseAllocationModal'
 import { generateCIPLPdfBytes, generatePackingLabelsPdfBytes } from '../services/ciplDocuments'
 import { ERPChatbot } from '../components/chat/ERPChatbot'
 
@@ -839,17 +843,17 @@ describe('All 22 UI Modules, Auth Shell & Interactive Modals', () => {
     expect(eligibleCheckbox).toBeEnabled()
     expect(eligibleCheckbox).toBeChecked()
 
-    const lCodeSelect = screen.getByLabelText('L-Code for item 20') as HTMLSelectElement
-    expect(lCodeSelect).toBeEnabled()
-    expect(lCodeSelect.value).toBe('')
+    const lCodeInput = screen.getByLabelText('L-Code for item 20') as HTMLInputElement
+    expect(lCodeInput).toBeEnabled()
+    expect(lCodeInput.value).toBe('')
 
-    // Trying to apply without selecting an L-Code blocks submission and alerts
+    // Trying to apply without entering an L-Code blocks submission and alerts
     fireEvent.click(screen.getByRole('button', { name: /Apply to Worksheet/i }))
     expect(alertSpy).toHaveBeenCalledWith(expect.stringMatching(/Please select an L-Code/i))
     expect(onApplyMock).not.toHaveBeenCalled()
 
-    // Selecting an L-Code allows Apply to Worksheet and persists L-Code on the non-stock item
-    fireEvent.change(lCodeSelect, { target: { value: 'L-20' } })
+    // Entering an L-Code allows Apply to Worksheet and persists L-Code on the non-stock item
+    fireEvent.change(lCodeInput, { target: { value: 'L-20' } })
     fireEvent.click(screen.getByRole('button', { name: /Apply to Worksheet/i }))
     expect(onApplyMock).toHaveBeenCalledTimes(1)
     const appliedItems = onApplyMock.mock.calls[0][0]
@@ -1461,6 +1465,311 @@ describe('All 22 UI Modules, Auth Shell & Interactive Modals', () => {
     unmount()
   })
 
+  it('creates multiple POs across 3 vendors (3 from V1, 2 from V2, 5 from V3 out of 10 items), preserves sequential edits, and displays Created POs clearly', async () => {
+    mockBackendFetch()
+    await db.resetToDefault()
+    setAuthToken('mock-token-admin')
+
+    let wsItems: any[] = Array.from({ length: 10 }, (_, idx) => {
+      const n = idx + 1
+      return {
+        id: `MV-ITEM-${n}`,
+        sl_no: n,
+        client_po_item_no: String(n),
+        description: `NON-STOCK CUSTOM VALVE #${n}`,
+        qty: n,
+        uom: 'PCS',
+        heat_number: '',
+        certificate_number: '',
+        make: '',
+        remarks: '',
+        supplier_name: '',
+        supplier_po_number: '',
+        hs_code: '84818000',
+        country_of_origin: '',
+        unit_price: 100,
+        total_price: n * 100,
+        unit_weight_kg: 1,
+        total_net_weight_kg: n,
+        total_gross_weight_kg: n * 1.15,
+        package_type: 'Pallet',
+        package_no: '1',
+        l_code: `L-${n}`,
+        is_local: true,
+        purchase_type: 'local_purchase' as const,
+      }
+    })
+
+    const wsBase = {
+      id: 'WS-MULTI-VENDOR',
+      client: 'Client Multi',
+      po_number: 'PO-CLIENT-10',
+      msg_ref: 'MSG-26-10',
+      order_date: '2026-12-02',
+      currency: 'AED' as const,
+      items: wsItems,
+      saved_at: '2026-12-02',
+    }
+
+    const Wrapper = () => {
+      const [itemsState, setItemsState] = React.useState(wsItems)
+      return (
+        <InPagePurchaseOrderTab
+          worksheetData={{ ...wsBase, items: itemsState }}
+          selectedItemIds={new Set(itemsState.map(i => i.id))}
+          onApply={(updated) => {
+            wsItems = updated
+            setItemsState(updated)
+          }}
+          onBack={() => {}}
+          showToast={() => {}}
+        />
+      )
+    }
+
+    const { unmount } = render(<Wrapper />)
+
+    // Assign 3 items to V1, 2 items to V2, 5 items to V3
+    for (let i = 1; i <= 3; i++) {
+      fireEvent.change(screen.getByLabelText(`Vendor for item ${i}`), {
+        target: { value: 'AL GHAITH OILFIELD SUPPLIES' },
+      })
+    }
+    for (let i = 4; i <= 5; i++) {
+      fireEvent.change(screen.getByLabelText(`Vendor for item ${i}`), {
+        target: { value: 'PETROTECH ENGINEERING SERVICES' },
+      })
+    }
+    for (let i = 6; i <= 10; i++) {
+      fireEvent.change(screen.getByLabelText(`Vendor for item ${i}`), {
+        target: { value: 'AL SHARQ FABRICATORS LLC' },
+      })
+    }
+
+    // Verify 3 distinct POs are planned automatically
+    expect(screen.getByText(/Multi-Vendor PO Plan \(3 separate POs\)/i)).toBeInTheDocument()
+    const poV1Input = screen.getByLabelText('Vendor PO Number for AL GHAITH OILFIELD SUPPLIES') as HTMLInputElement
+    const poV2Input = screen.getByLabelText('Vendor PO Number for PETROTECH ENGINEERING SERVICES') as HTMLInputElement
+    const poV3Input = screen.getByLabelText('Vendor PO Number for AL SHARQ FABRICATORS LLC') as HTMLInputElement
+    expect(poV1Input.value).not.toBe(poV2Input.value)
+    expect(poV2Input.value).not.toBe(poV3Input.value)
+    expect(poV1Input.value).not.toBe(poV3Input.value)
+
+    // Open Create PO popup -> shows 3 Vendor PO sections
+    fireEvent.click(screen.getByRole('button', { name: /Create 3 POs \(10\)/i }))
+    expect(screen.getByRole('dialog', { name: 'Create PO Modal' })).toBeInTheDocument()
+    expect(screen.getByText(/Create 3 Purchase Orders — 10 Selected Items/i)).toBeInTheDocument()
+
+    // Confirm & Create 3 POs -> creates all 3 POs and switches to Created POs view
+    fireEvent.click(screen.getByRole('button', { name: /Confirm & Create 3 POs/i }))
+
+    await waitFor(() => {
+      expect(screen.getByText(/Created Purchase Orders \(3\)/i)).toBeInTheDocument()
+    })
+
+    // Verify each vendor received the exact expected items and distinct PO numbers
+    const v1Items = wsItems.filter(it => it.supplier_name === 'AL GHAITH OILFIELD SUPPLIES' && it.po_created)
+    const v2Items = wsItems.filter(it => it.supplier_name === 'PETROTECH ENGINEERING SERVICES' && it.po_created)
+    const v3Items = wsItems.filter(it => it.supplier_name === 'AL SHARQ FABRICATORS LLC' && it.po_created)
+    expect(v1Items).toHaveLength(3)
+    expect(v2Items).toHaveLength(2)
+    expect(v3Items).toHaveLength(5)
+    expect(new Set([v1Items[0].supplier_po_number, v2Items[0].supplier_po_number, v3Items[0].supplier_po_number]).size).toBe(3)
+
+    // Created POs view clearly shows all 3 PO cards with item counts and export actions
+    expect(screen.getByText(/3 Item\(s\)/i)).toBeInTheDocument()
+    expect(screen.getByText(/2 Item\(s\)/i)).toBeInTheDocument()
+    expect(screen.getByText(/5 Item\(s\)/i)).toBeInTheDocument()
+    expect(screen.getAllByRole('button', { name: /PO \(\.pdf\)/i })).toHaveLength(3)
+
+    // Filter Created POs by Vendor V2 narrows down cleanly
+    fireEvent.change(screen.getByPlaceholderText(/Filter by PO #, Vendor, L-Code/i), {
+      target: { value: 'PETROTECH' },
+    })
+    expect(screen.getByText(/2 Item\(s\)/i)).toBeInTheDocument()
+    expect(screen.queryByText(/5 Item\(s\)/i)).not.toBeInTheDocument()
+
+    unmount()
+  })
+
+  it('preserves pending drafts on remaining items during sequential PO creation and generates distinct PO numbers per vendor in LocalPurchaseAllocationModal', async () => {
+    mockBackendFetch()
+    await db.resetToDefault()
+    setAuthToken('mock-token-admin')
+
+    let wsItems: any[] = [
+      {
+        id: 'SEQ-1',
+        sl_no: 1,
+        client_po_item_no: '10',
+        description: 'NON-STOCK ITEM 10',
+        qty: 2,
+        uom: 'PCS',
+        heat_number: '',
+        certificate_number: '',
+        make: '',
+        remarks: '',
+        supplier_name: '',
+        supplier_po_number: '',
+        hs_code: '73079300',
+        country_of_origin: '',
+        unit_price: 50,
+        total_price: 100,
+        unit_weight_kg: 1,
+        total_net_weight_kg: 2,
+        total_gross_weight_kg: 2.3,
+        package_no: '1',
+        l_code: 'L-10',
+        is_local: true,
+        purchase_type: 'local_purchase' as const,
+      },
+      {
+        id: 'SEQ-2',
+        sl_no: 2,
+        client_po_item_no: '20',
+        description: 'NON-STOCK ITEM 20',
+        qty: 3,
+        uom: 'PCS',
+        heat_number: '',
+        certificate_number: '',
+        make: '',
+        remarks: '',
+        supplier_name: '',
+        supplier_po_number: '',
+        hs_code: '73079300',
+        country_of_origin: '',
+        unit_price: 0,
+        total_price: 0,
+        unit_weight_kg: 1,
+        total_net_weight_kg: 3,
+        total_gross_weight_kg: 3.45,
+        package_no: '1',
+        l_code: '',
+        is_local: true,
+        purchase_type: 'local_purchase' as const,
+      },
+    ]
+
+    const Wrapper = () => {
+      const [itemsState, setItemsState] = React.useState(wsItems)
+      return (
+        <InPagePurchaseOrderTab
+          worksheetData={{
+            id: 'WS-SEQ',
+            client: 'Client Seq',
+            po_number: 'PO-SEQ',
+            msg_ref: 'MSG-SEQ',
+            currency: 'AED',
+            items: itemsState,
+          }}
+          selectedItemIds={new Set(['SEQ-1', 'SEQ-2'])}
+          onApply={(updated) => {
+            wsItems = updated
+            setItemsState(updated)
+          }}
+          onBack={() => {}}
+          showToast={() => {}}
+        />
+      )
+    }
+
+    const { unmount } = render(<Wrapper />)
+
+    // Edit L-Code on item 20, then uncheck item 20 before creating PO for item 10
+    const lCode20 = screen.getByLabelText('L-Code for item 20') as HTMLInputElement
+    fireEvent.change(lCode20, { target: { value: 'L-20' } })
+    const checkboxes = screen.getAllByTitle('Select non-stock item for Local Purchase') as HTMLInputElement[]
+    fireEvent.click(checkboxes[1]) // uncheck item 20
+
+    // Create PO for item 10 -> confirm
+    fireEvent.click(screen.getAllByRole('button', { name: /Create PO/i })[0])
+    fireEvent.click(screen.getByRole('button', { name: /Confirm & Create PO/i }))
+
+    // Item 20 remains pending and retains its unsaved L-20 draft!
+    await waitFor(() => {
+      const remainingLCode = screen.getByLabelText('L-Code for item 20') as HTMLInputElement
+      expect(remainingLCode.value).toBe('L-20')
+    })
+    unmount()
+
+    // Also verify LocalPurchaseAllocationModal assigns distinct PO numbers when multiple suppliers are set
+    let appliedModalItems: any[] = []
+    const { unmount: unmountModal } = render(
+      <LocalPurchaseAllocationModal
+        isOpen={true}
+        onClose={() => {}}
+        data={{
+          id: 'WS-LP-MULTI',
+          client: 'Client LP',
+          po_number: 'PO-LP',
+          msg_ref: 'MSG-LP',
+          currency: 'AED',
+          items: [
+            {
+              id: 'LP-1',
+              sl_no: 1,
+              client_po_item_no: '1',
+              description: 'MACHINED FLANGE 1',
+              qty: 2,
+              uom: 'PCS',
+              heat_number: '',
+              certificate_number: '',
+              make: '',
+              remarks: '',
+              supplier_name: 'AL GHAITH OILFIELD SUPPLIES',
+              supplier_po_number: '',
+              hs_code: '73079100',
+              country_of_origin: '',
+              unit_price: 100,
+              total_price: 200,
+              unit_weight_kg: 1,
+              total_net_weight_kg: 2,
+              total_gross_weight_kg: 2.3,
+              package_no: '1',
+              l_code: 'L-1',
+              is_local: true,
+              is_machined: true,
+            },
+            {
+              id: 'LP-2',
+              sl_no: 2,
+              client_po_item_no: '2',
+              description: 'MACHINED FLANGE 2',
+              qty: 2,
+              uom: 'PCS',
+              heat_number: '',
+              certificate_number: '',
+              make: '',
+              remarks: '',
+              supplier_name: 'PETROTECH ENGINEERING SERVICES',
+              supplier_po_number: '',
+              hs_code: '73079100',
+              country_of_origin: '',
+              unit_price: 150,
+              total_price: 300,
+              unit_weight_kg: 1,
+              total_net_weight_kg: 2,
+              total_gross_weight_kg: 2.3,
+              package_no: '1',
+              l_code: 'L-2',
+              is_local: true,
+              is_machined: true,
+            },
+          ],
+        }}
+        onApplyLocalPurchase={(updated) => {
+          appliedModalItems = updated
+        }}
+      />
+    )
+    fireEvent.click(screen.getByRole('button', { name: /Apply & Split on Worksheet/i }))
+    expect(appliedModalItems).toHaveLength(2)
+    expect(appliedModalItems[0].supplier_po_number).toBeTruthy()
+    expect(appliedModalItems[1].supplier_po_number).toBeTruthy()
+    expect(appliedModalItems[0].supplier_po_number).not.toBe(appliedModalItems[1].supplier_po_number)
+    unmountModal()
+  })
+
   it('supports Create CIPL tab, multi-package split, persistent item weights, Certificate Excel weight import, and individual Packing Labels with PDF/Excel output', async () => {
     mockBackendFetch()
     db.resetToDefault()
@@ -1717,5 +2026,451 @@ describe('All 22 UI Modules, Auth Shell & Interactive Modals', () => {
     })
 
     unmount()
+  })
+
+  it('filters HeatNumberCombobox strictly to Excel heats mapped against the matching item and never dumps all sizes', async () => {
+    mockBackendFetch()
+    db.resetToDefault()
+    setAuthToken('mock-token-admin')
+
+    const rc6x3 = db.addItem({
+      item_code: 'RC-6X3-S40-WPB',
+      item_description: 'CONC. RED. 6" X 3", SCH.40, BW, SMLS, ASTM A/ SA 234 WPB',
+      material_grade: 'A234 WPB',
+      specification: 'ASME B16.9',
+      size: '6x3',
+      uom: 'PCS',
+      unit_price_aed: 95,
+      is_active: true,
+    }, 'admin@msgoilfield.ae').item!
+
+    const tee6x3 = db.addItem({
+      item_code: 'TEE-6X3-XXS-WPB',
+      item_description: 'EQUAL TEE 6" X 3", XXS, BW, SMLS, A234 WPB',
+      material_grade: 'A234 WPB',
+      specification: 'ASME B16.9',
+      size: '6x3',
+      uom: 'PCS',
+      unit_price_aed: 150,
+      is_active: true,
+    }, 'admin@msgoilfield.ae').item!
+
+    const ecc6x3 = db.addItem({
+      item_code: 'ER-6X3-S80-WPB',
+      item_description: 'ECC. RED. 6" X 3", SCH.80, BW, SMLS, A234 WPB',
+      material_grade: 'A234 WPB',
+      specification: 'ASME B16.9',
+      size: '6x3',
+      uom: 'PCS',
+      unit_price_aed: 110,
+      is_active: true,
+    }, 'admin@msgoilfield.ae').item!
+
+    const rc3x25 = db.addItem({
+      item_code: 'RC-3X25-S40-WPB',
+      item_description: 'CONC. RED. 3" X 2.1/2", SCH.40, BW, SMLS, ASTM A/ SA 234 WPB',
+      material_grade: 'A234 WPB',
+      specification: 'ASME B16.9',
+      size: '3x2.5',
+      uom: 'PCS',
+      unit_price_aed: 55,
+      is_active: true,
+    }, 'admin@msgoilfield.ae').item!
+
+    db.addStockLot({
+      item_id: rc6x3.id,
+      heat_number: 'RC-6X3-S40-H1',
+      yom: 2025,
+      quantity: 5,
+      purchase_type: 'regular',
+      supplier_name: 'BENKAN THAILAND',
+      warehouse_location: 'YARD-1',
+      userEmail: 'admin@msgoilfield.ae',
+    })
+    db.addStockLot({
+      item_id: tee6x3.id,
+      heat_number: 'TEE-6X3-XXS-H2',
+      yom: 2025,
+      quantity: 2,
+      purchase_type: 'regular',
+      supplier_name: 'BENKAN THAILAND',
+      warehouse_location: 'YARD-1',
+      userEmail: 'admin@msgoilfield.ae',
+    })
+    db.addStockLot({
+      item_id: ecc6x3.id,
+      heat_number: '68C20M098',
+      yom: 2025,
+      quantity: 2,
+      purchase_type: 'regular',
+      supplier_name: 'BENKAN THAILAND',
+      warehouse_location: 'YARD-1',
+      userEmail: 'admin@msgoilfield.ae',
+    })
+    db.addStockLot({
+      item_id: rc3x25.id,
+      heat_number: '65N28008',
+      yom: 2025,
+      quantity: 9,
+      purchase_type: 'regular',
+      supplier_name: 'BENKAN THAILAND',
+      warehouse_location: 'YARD-1',
+      userEmail: 'admin@msgoilfield.ae',
+    })
+
+    const extraLots = db.getMasterStockView()
+
+    // 1. Conc. Red. 6x3 Sch.40 must show ONLY RC-6X3-S40-H1 — never Tee/Ecc.Red/other sizes
+    const { unmount } = render(
+      <HeatNumberCombobox
+        value=""
+        description='CONC. RED. 6" X 3", SCH.40, BW, SMLS, ASTM A/ SA 234 WPB, ASME B16.9'
+        extraLots={extraLots}
+        onChange={() => {}}
+      />
+    )
+
+    fireEvent.click(screen.getByTitle(/Select from authentic Heat Numbers/i))
+    await waitFor(() => {
+      expect(screen.getByText('RC-6X3-S40-H1')).toBeInTheDocument()
+    })
+    expect(screen.queryByText('TEE-6X3-XXS-H2')).not.toBeInTheDocument()
+    expect(screen.queryByText('68C20M098')).not.toBeInTheDocument()
+    expect(screen.queryByText('65N28008')).not.toBeInTheDocument()
+    unmount()
+
+    // 2. Unmapped item in Excel must show empty state instead of dumping all sizes
+    const { unmount: unmount2 } = render(
+      <HeatNumberCombobox
+        value=""
+        description='ELBOW 12", 90DEG, SCH.40, LR, BW, SMLS, A234 WPB'
+        extraLots={extraLots}
+        onChange={() => {}}
+      />
+    )
+    fireEvent.click(screen.getByTitle(/Select from authentic Heat Numbers/i))
+    await waitFor(() => {
+      expect(screen.getByText(/No heat number mapped in Excel for this item/i)).toBeInTheDocument()
+    })
+    expect(screen.queryByText('RC-6X3-S40-H1')).not.toBeInTheDocument()
+    unmount2()
+  })
+
+  it('parses SO PDF MSG-1126-2254 including Item#31 (LSW40150S80RF) and keeps it eligible in Create Purchase Order even if unrelated 1.1/2 flanges exist in stock', async () => {
+    mockBackendFetch()
+    db.resetToDefault()
+    setAuthToken('mock-token-admin')
+
+    // Generate a self-contained Zoho-format SO PDF matching MSG-1126-2254 (rows 30..33 + DISCOUNT artifact)
+    const pdfDoc = await PDFDocument.create()
+    const page = pdfDoc.addPage([595, 842])
+    const lines = [
+      'Sales Order# MSG-1126-2254',
+      'Bill To',
+      'SPEC OIL & GAS FZCO',
+      'Ref# : PO-08057',
+      '#',
+      'Item & Description',
+      'Client PO',
+      'Item No',
+      'Qty',
+      'Rate',
+      'Amount',
+      '30 SW15150S80RFA105MFF-STOCK',
+      'SOCKETWELD FLANGE RF, 1/2", 150#, S.80, A105N ASME B16.5',
+      '30',
+      '7.00',
+      'pcs',
+      '16.00',
+      '112.00',
+      '31 LSW15150S80RF',
+      'FLANGE 1/2", 150#, SCH.80, SWRF, A105N, ASME B16.5',
+      '30',
+      '43.00',
+      'pcs',
+      '16.00',
+      '688.00',
+      '32 LSW40150S80RF',
+      'FLANGE 1.1/2", 150#, SCH.80, SWRF, A105N, ASME B16.5',
+      '31',
+      '40.00',
+      'pcs',
+      '36.00',
+      '1,440.00',
+      '33 LSW20300S80F316L',
+      'FLANGE 3/4", 300#, SCH.80S, SWRF, A182 F316/316L, ASME B16.5',
+      '32',
+      '6.00',
+      'pcs',
+      '122.00',
+      '732.00',
+      '34 D ISCOUNT',
+      '1.00',
+      '-3,250.00',
+      '-3,250.00',
+      'Sub Total',
+      '180,000.00',
+    ]
+    const streamBody = lines
+      .map((txt, idx) => `BT 1 0 0 1 40 ${780 - idx * 14} Tm (${txt.replace(/([()\\])/g, '\\$1')}) Tj ET`)
+      .join('\n')
+    const streamRef = pdfDoc.context.register(pdfDoc.context.stream(streamBody))
+    page.node.set(PDFName.of('Contents'), streamRef)
+    const pdfBytes = await pdfDoc.save()
+    const file = new File([pdfBytes as any], 'MSG-1126-2254-SO.pdf', { type: 'application/pdf' })
+    const parsed = await parseCustomerSOPDF(file)
+
+    expect(parsed.soNumber).toBe('MSG-1126-2254')
+    expect(parsed.items.length).toBe(4)
+    expect(parsed.discount).toBe(3250)
+    const poItem31 = parsed.items.find(it => it.clientPoItemNo === '31')
+    expect(poItem31).toBeTruthy()
+    expect(poItem31?.itemCode).toBe('LSW40150S80RF')
+    expect(poItem31?.requiredQty).toBe(40)
+    expect(poItem31?.rate).toBe(36)
+
+    // Add an unrelated 1.1/2" 150# SCH.80 WNRF flange to Master Stock (same 28-char prefix, different fitting)
+    const wnrfItem = db.addItem({
+      item_code: 'WN40150S80RF-STOCK',
+      item_description: 'FLANGE 1.1/2", 150#, SCH.80, WNRF, A105N, ASME B16.5',
+      material_grade: 'A105N',
+      specification: 'ASME B16.5',
+      size: '1.5"',
+      uom: 'PCS',
+      unit_price_aed: 30,
+      is_active: true,
+    }, 'admin@msgoilfield.ae').item!
+
+    db.addStockLot({
+      item_id: wnrfItem.id,
+      heat_number: 'WN-40150-H1',
+      yom: 2025,
+      quantity: 25,
+      purchase_type: 'regular',
+      supplier_name: 'MELESI ITALY',
+      warehouse_location: 'YARD-1',
+      userEmail: 'admin@msgoilfield.ae',
+    })
+
+    const masterStock = db.getMasterStockView()
+    const item31Line = {
+      id: 'ROW-SO-32',
+      sl_no: 32,
+      client_po_item_no: '31',
+      item_code: 'LSW40150S80RF',
+      description: poItem31!.itemDescription,
+      qty: 40,
+      uom: 'PCS',
+      heat_number: '',
+      certificate_number: '',
+      make: '',
+      remarks: '',
+      supplier_name: '',
+      supplier_po_number: '',
+      hs_code: '73079100',
+      country_of_origin: '',
+      unit_price: 36,
+      total_price: 1440,
+      unit_weight_kg: 1.5,
+      total_net_weight_kg: 60,
+      total_gross_weight_kg: 69,
+      package_no: '1',
+    }
+
+    expect(isItemAvailableInStock(item31Line, masterStock)).toBe(false)
+
+    const { unmount } = render(
+      <InPagePurchaseOrderTab
+        worksheetData={{
+          id: 'WS-MSG-2254',
+          client: 'SPEC OIL & GAS FZCO',
+          po_number: 'PO-08057',
+          msg_ref: 'MSG-1126-2254',
+          order_date: '2026-11-28',
+          currency: 'AED',
+          items: [item31Line],
+          saved_at: '2026-11-28',
+        }}
+        selectedItemIds={new Set(['ROW-SO-32'])}
+        onApply={() => {}}
+        onBack={() => {}}
+        showToast={() => {}}
+      />
+    )
+
+    expect(screen.getByText(/FLANGE 1\.1\/2", 150#, SCH\.80, SWRF, A105N, ASME B16\.5/i)).toBeInTheDocument()
+    const item31LCodeInput = screen.getByLabelText('L-Code for item 31') as HTMLInputElement
+    expect(item31LCodeInput.type).toBe('text')
+    expect(item31LCodeInput.value).toBe('LSW40150S80RF')
+    unmount()
+  })
+
+  it('excludes already-applied stock items (available_qty=0, physical_qty>0) from Purchase Order creation and disables L-Code for stock items while keeping local/machined items enabled', () => {
+    mockBackendFetch()
+    db.resetToDefault()
+    setAuthToken('mock-token-admin')
+
+    const elbow6 = db.addItem({
+      item_code: 'EL90-150-S40-WPB-STOCK',
+      item_description: 'ELBOW 6", 90DEG, SCH.40, LR, BW, SMLS, ASTM A/ SA 234WPB ,ASME B16.9',
+      material_grade: 'A234 WPB',
+      specification: 'ASME B16.9',
+      size: '6"',
+      uom: 'PCS',
+      unit_price_aed: 171.6,
+      is_active: true,
+    }, 'admin@msgoilfield.ae').item!
+
+    const elbowLot = db.addStockLot({
+      item_id: elbow6.id,
+      heat_number: '025719',
+      yom: 2025,
+      quantity: 20,
+      purchase_type: 'regular',
+      supplier_name: 'BENKAN THAILAND',
+      warehouse_location: 'YARD-1',
+      userEmail: 'admin@msgoilfield.ae',
+    }).lot!
+
+    // Simulate all 20 PCS already applied/reserved to the order (available_qty becomes 0 while physical_qty=20)
+    const orderRes = db.createSalesOrder({
+      customer_name: 'Stock Test Client',
+      so_number: 'SO-ALLOC-STOCK',
+      po_number: 'PO-ALLOC-STOCK',
+      required_delivery_date: '2026-12-20',
+      items: [
+        {
+          item_code: 'EL90-150-S40-WPB-STOCK',
+          item_description: 'ELBOW 6", 90DEG, SCH.40, LR, BW, SMLS, ASTM A/ SA 234WPB ,ASME B16.9',
+          uom: 'PCS',
+          required_qty: 20,
+        },
+        {
+          item_code: 'LBL-250-300',
+          item_description: 'FLANGE 10", 300#, BLIND RF, A105N, ASME B16.5',
+          uom: 'PCS',
+          required_qty: 3,
+          is_local: true,
+          purchase_type: 'local_purchase',
+        },
+      ],
+      userEmail: 'admin@msgoilfield.ae',
+    }).order!
+
+    const allocStockLine = orderRes.items[0]
+    db.allocateManual(orderRes.id, allocStockLine.id, elbowLot.id, 20, 'admin@msgoilfield.ae')
+    expect(db.getAvailableStockQtyForHeat('025719')).toBe(0)
+
+    const wsData: SourcingWorksheetData = {
+      id: 'WS-STOCK-VS-LOCAL',
+      client: 'Stock Test Client',
+      po_number: 'PO-ALLOC-STOCK',
+      msg_ref: 'SO-ALLOC-STOCK',
+      order_date: '2026-12-02',
+      currency: 'AED',
+      items: [
+        {
+          id: allocStockLine.id,
+          sl_no: 7,
+          client_po_item_no: '6',
+          item_code: 'EL90-150-S40-WPB-STOCK',
+          description: 'ELBOW 6", 90DEG, SCH.40, LR, BW, SMLS, ASTM A/ SA 234WPB ,ASME B16.9',
+          qty: 20,
+          uom: 'PCS',
+          heat_number: '025719',
+          certificate_number: '',
+          make: '',
+          remarks: '',
+          supplier_name: '',
+          supplier_po_number: '',
+          hs_code: '73079300',
+          country_of_origin: '',
+          unit_price: 171.6,
+          total_price: 3432,
+          unit_weight_kg: 10,
+          total_net_weight_kg: 200,
+          total_gross_weight_kg: 230,
+          package_no: '1',
+        },
+        {
+          id: 'ROW-BENKAN-STK',
+          sl_no: 8,
+          client_po_item_no: '7',
+          description: 'ELBOW 8", 90DEG, SCH.40, LR, BW, SMLS, ASTM A/ SA 234WPB ,ASME B16.9',
+          qty: 4,
+          uom: 'PCS',
+          heat_number: '68C00M089',
+          certificate_number: '',
+          make: 'BENKAN THAILAND CORP',
+          remarks: '',
+          supplier_name: 'BENKAN THAILAND',
+          supplier_po_number: '',
+          hs_code: '73079300',
+          country_of_origin: 'Thailand',
+          unit_price: 365.65,
+          total_price: 1462.6,
+          unit_weight_kg: 15,
+          total_net_weight_kg: 60,
+          total_gross_weight_kg: 69,
+          package_no: '1',
+        },
+        {
+          id: 'ROW-MACH-LOCAL',
+          sl_no: 3,
+          client_po_item_no: '2',
+          description: 'CONC. RED. 6" X 3", SCH.40, BW, SMLS, ASTM A/ SA 234 WPB (MACHINED FROM S.80 TO S.40)',
+          qty: 1,
+          uom: 'PCS',
+          heat_number: '65P20M035',
+          certificate_number: '',
+          make: '',
+          remarks: 'Machined/Fabricated item',
+          supplier_name: '',
+          supplier_po_number: '',
+          hs_code: '73079300',
+          country_of_origin: '',
+          unit_price: 92.65,
+          total_price: 92.65,
+          unit_weight_kg: 3,
+          total_net_weight_kg: 3,
+          total_gross_weight_kg: 3.45,
+          package_no: '1',
+          is_machined: true,
+        },
+      ],
+      saved_at: '2026-12-02',
+    }
+
+    // 1. InPagePurchaseOrderTab hides both stock items (even allocated/0-avail) and keeps only local/machined row
+    const { unmount } = render(
+      <InPagePurchaseOrderTab
+        worksheetData={wsData}
+        selectedItemIds={new Set()}
+        onApply={() => {}}
+        onBack={() => {}}
+        showToast={() => {}}
+      />
+    )
+
+    expect(screen.getByText(/2 Stock item\(s\) hidden/i)).toBeInTheDocument()
+    expect(screen.queryByText(/ELBOW 6", 90DEG/i)).not.toBeInTheDocument()
+    expect(screen.queryByText(/ELBOW 8", 90DEG/i)).not.toBeInTheDocument()
+    expect(screen.getByText(/MACHINED FROM S\.80 TO S\.40/i)).toBeInTheDocument()
+    expect(screen.getByLabelText('L-Code for item 2')).toBeEnabled()
+    unmount()
+
+    // 2. LocalPurchaseAllocationModal disables L-Code dropdown for stock items & enables it for local/machined row
+    const { unmount: unmountModal } = render(
+      <LocalPurchaseAllocationModal
+        isOpen={true}
+        onClose={() => {}}
+        data={wsData}
+        onApplyLocalPurchase={() => {}}
+      />
+    )
+    expect(screen.getByLabelText('Modal L-Code for item 6')).toBeDisabled()
+    expect(screen.getByLabelText('Modal L-Code for item 7')).toBeDisabled()
+    expect(screen.getByLabelText('Modal L-Code for item 2')).toBeEnabled()
+    unmountModal()
   })
 })

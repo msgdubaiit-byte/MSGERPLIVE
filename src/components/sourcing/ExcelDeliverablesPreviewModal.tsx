@@ -398,7 +398,9 @@ export const ExcelDeliverablesPreviewModal: React.FC<ExcelDeliverablesPreviewMod
             {/* TAB 4: CIPL COMMERCIAL INVOICE */}
             {activeTab === 'cipl_invoice' && (() => {
               const totalQty = items.reduce((sum, it) => sum + extractQtyNumber(it.qty), 0)
-              const totalAmt = items.reduce((sum, it) => sum + extractQtyNumber(it.qty) * (it.unit_price || 50), 0)
+              const subtotalAmt = items.reduce((sum, it) => sum + extractQtyNumber(it.qty) * (it.unit_price || 50), 0)
+              const discountAmt = Math.max(0, Number(data.discount || 0))
+              const totalAmt = Math.max(0, subtotalAmt - discountAmt)
               return (
                 <div className="space-y-4">
                   <div className="text-center space-y-0.5 border-b-2 border-purple-600 pb-3">
@@ -470,6 +472,22 @@ export const ExcelDeliverablesPreviewModal: React.FC<ExcelDeliverablesPreviewMod
                         ))}
                       </tbody>
                       <tfoot>
+                        {discountAmt > 0 && (
+                          <>
+                            <tr className="bg-slate-50 font-semibold border-t border-slate-200">
+                              <td colSpan={8} className="p-2 text-right uppercase text-slate-700">SUB TOTAL:</td>
+                              <td className="p-2 text-right font-mono text-slate-800">
+                                {data.currency || 'AED'} {subtotalAmt.toLocaleString('en-US', { minimumFractionDigits: 2 })}
+                              </td>
+                            </tr>
+                            <tr className="bg-rose-50/70 font-semibold border-t border-rose-200">
+                              <td colSpan={8} className="p-2 text-right uppercase text-rose-700">LESS: CUSTOMER DISCOUNT:</td>
+                              <td className="p-2 text-right font-mono text-rose-700">
+                                -{data.currency || 'AED'} {discountAmt.toLocaleString('en-US', { minimumFractionDigits: 2 })}
+                              </td>
+                            </tr>
+                          </>
+                        )}
                         <tr className="bg-purple-50 font-bold border-t-2 border-purple-300">
                           <td colSpan={5} className="p-2 text-right uppercase text-purple-950">TOTAL INVOICE VALUE:</td>
                           <td className="p-2 text-center font-bold">{totalQty}</td>

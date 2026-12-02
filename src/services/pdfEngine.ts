@@ -5,7 +5,7 @@ import { PDFDocument, rgb, StandardFonts, degrees, decodePDFRawStream, PDFRawStr
 import JSZip from 'jszip'
 import { getUploadedCertificateBytes, getAuthenticCertificateBytes, isValidPdfBytes, safeFetchPdfBytes, resolveBackendMtcBytes } from './zipExtractor'
 import { SalesOrder } from '../types'
-import { autoDetectMake, autoDetectSupplier, autoDetectHSCode, autoDetectCountryOfOrigin } from './sourcingEngine'
+import { autoDetectMake, autoDetectSupplier, autoDetectHSCode, autoDetectCountryOfOrigin, isLocalPurchaseProductCode } from './sourcingEngine'
 import { db } from './db'
 
 export interface StampOptions {
@@ -1595,6 +1595,7 @@ export async function parseCustomerSOPDF(file: File): Promise<{
   poNumber: string
   soNumber?: string
   deliveryDate: string
+  discount?: number
   items: {
     position?: number
     itemCode: string
@@ -1605,6 +1606,7 @@ export async function parseCustomerSOPDF(file: File): Promise<{
     clientPoItemNo?: string
     rate?: number
     purchaseType?: 'regular' | 'local_purchase'
+    lCode?: string
     make?: string
     supplierName?: string
     packageType?: string
@@ -1734,6 +1736,14 @@ export async function parseCustomerSOPDF(file: File): Promise<{
                   .replace(/\bCONC\.\s+RD\b/i, 'CONC. RED')
                   .replace(/\bRDUC\s*ING\b/i, 'REDUCING')
                   .replace(/\bRD\.\s+T\b/i, 'RED. TEE')
+                  .replace(/\bBL\s+IND\b/g, 'BLIND')
+                  .replace(/\bOR\s+IF\s+ICE\b/g, 'ORIFICE')
+                  .replace(/\bTAPP\s+ING\b/g, 'TAPPING')
+                  .replace(/\bMACH\s+INED\b/g, 'MACHINED')
+                  .replace(/\bLP\s+IPE/g, 'LPIPE')
+                  .replace(/\bP\s+IPE\b/g, 'PIPE')
+                  .replace(/\bO\s+IL\b/g, 'OIL')
+                  .replace(/\bD\s+ISCOUNT\b/g, 'DISCOUNT')
                 if (text) decodedLines.push(text)
               }
             }
@@ -1847,8 +1857,9 @@ export async function parseCustomerSOPDF(file: File): Promise<{
     if (/^(?:HEAT|LOCATION|LOC|ITEM|LINE|PCS|UNIT|PO|REF|AMOUNT|RATE|QTY)/i.test(str)) return false
 
     return (
-      /^(?:LOC[-_]?|L[-_]?)?(?:CR|RT|BL|WSO|WN|LWN|SW|TH|EL|LEL|CPL|CP|TEE|TE|RED|RD|CAP|CA|WBL|NIP|NI|FLG|FL|PIP|VAL|GSK|BOLT|TO|SO|WO|LTO|LSO|LWO)[0-9A-Z_\-\/&]{3,40}$/i.test(str) ||
-      /^[A-Z]{2,6}[0-9]{2,8}[A-Z0-9_\-\/&]{2,30}$/i.test(str)
+      /^(?:LOC[-_]?|L[-_]?)?(?:CR|RT|BL|WSO|WN|LWN|SW|TH|EL|LEL|CPL|CP|TEE|TE|RED|RD|CAP|CA|WBL|NIP|NI|FLG|FL|PIP|VAL|GSK|BOLT|TO|SO|WO|LTO|LSO|LWO|LPIPE)[0-9A-Z_\-\/&()]{3,40}$/i.test(str) ||
+      /^[A-Z]{2,6}[0-9]{2,8}[A-Z0-9_\-\/&()]{2,35}$/i.test(str) ||
+      /^L[A-Z]{2,10}[0-9]{1,8}[A-Z0-9_\-\/&()]*$/i.test(str)
     )
   }
 
@@ -1901,6 +1912,7 @@ export async function parseCustomerSOPDF(file: File): Promise<{
     clientPoItemNo?: string
     rate?: number
     purchaseType?: 'regular' | 'local_purchase'
+    lCode?: string
     make?: string
     supplierName?: string
     countryOfOrigin?: string
@@ -1914,6 +1926,31 @@ export async function parseCustomerSOPDF(file: File): Promise<{
   }[] = []
 
   let i = 0
+  let extractedDiscount = 0
+
+  const isDiscountRow = (desc: string, tokens: string[] = []): boolean => {
+    const trimmed = desc.trim()
+    if (!/(?:^|\s)d\s*i\s*s\s*c\s*o\s*u\s*n\s*t(?:\s|[:\-0-9]|$)/i.test(trimmed)) return false
+    if (/^(?:less\s*[:\-]?\s*)?(?:customer\s+|special\s+|trade\s+)?d\s*i\s*s\s*c\s*o\s*u\s*n\s*t(?:\s|[:\-0-9]|$)/i.test(trimmed)) {
+      return true
+    }
+    return tokens.some(t => parseFloat(t) < 0)
+  }
+
+  const parseDiscountAmount = (textLines: string[], tokens: string[]): number => {
+    const inlineMatches = textLines.join(' ').match(/-?\d[\d,]*(?:\.\d+)?/g) || []
+    const parsedNums = [...inlineMatches, ...tokens]
+      .map(t => parseFloat(t.replace(/,/g, '')))
+      .filter(n => Number.isFinite(n))
+    const negatives = parsedNums.filter(n => n < 0)
+    if (negatives.length > 0) {
+      return Math.round(Math.abs(negatives[negatives.length - 1]) * 100) / 100
+    }
+    const positives = parsedNums.filter(n => n > 0)
+    if (positives.length === 0) return 0
+    // Skip trailing QTY=1 when followed by rate/amount
+    return Math.round(positives[positives.length - 1] * 100) / 100
+  }
 
   // Advance past initial preamble until first table header (Amount, Item No, Qty, Rate)
   while (i < lines.length) {
@@ -1988,6 +2025,25 @@ export async function parseCustomerSOPDF(file: File): Promise<{
       pos = items.length + 1
       code = line
       i++
+    } else if (isDiscountRow(line)) {
+      const discTokens: string[] = []
+      i++
+      while (i < lines.length) {
+        const cur = lines[i]
+        if (/^(?:total|amount\s*in\s*words|sub\s*total|standard\s*rate|zero\s*rate|vat)/i.test(cur)) break
+        const toks = cur.split(/\s+/)
+        if (toks.length > 0 && toks.every(t => /^-?[\d,]+(?:\.\d+)?$/.test(t) || /^(?:pcs|ea|nos)$/i.test(t))) {
+          toks.forEach(t => {
+            if (!/^(?:pcs|ea|nos)$/i.test(t)) discTokens.push(t.replace(/,/g, ''))
+          })
+          i++
+          continue
+        }
+        break
+      }
+      const amt = parseDiscountAmount([line], discTokens)
+      if (amt > 0) extractedDiscount = Math.round((extractedDiscount + amt) * 100) / 100
+      continue
     } else {
       i++
       continue
@@ -2027,7 +2083,7 @@ export async function parseCustomerSOPDF(file: File): Promise<{
       const mNextComb = cur.match(/^(\d{1,3})\s+(.*)$/)
       if (mNextComb) {
         const nextPos = parseInt(mNextComb[1], 10)
-        if (nextPos === (pos || 0) + 1 || isItemCode(mNextComb[2].split(/\s+/)[0])) {
+        if (nextPos === (pos || 0) + 1 || isItemCode(mNextComb[2].split(/\s+/)[0]) || isDiscountRow(mNextComb[2])) {
           break
         }
       }
@@ -2052,9 +2108,9 @@ export async function parseCustomerSOPDF(file: File): Promise<{
         continue
       }
 
-      // Check if line contains numbers (Client PO, Qty, Rate, Amount)
+      // Check if line contains numbers (Client PO, Qty, Rate, Amount, including negative discount amounts)
       const tokens = cur.split(/\s+/)
-      const isAllNumericTokens = tokens.length > 0 && tokens.every(t => /^[\d,]+(?:\.\d+)?$/.test(t) || /^(?:pcs|ea|nos)$/i.test(t))
+      const isAllNumericTokens = tokens.length > 0 && tokens.every(t => /^-?[\d,]+(?:\.\d+)?$/.test(t) || /^(?:pcs|ea|nos)$/i.test(t))
       if (isAllNumericTokens) {
         for (const t of tokens) {
           if (!/^(?:pcs|ea|nos)$/i.test(t)) {
@@ -2126,7 +2182,11 @@ export async function parseCustomerSOPDF(file: File): Promise<{
     }
 
     let itemDesc = descLines.join(' ').replace(/\s{2,}/g, ' ').trim()
-    if (/DISCOUNT/i.test(itemDesc)) {
+    if (isDiscountRow(itemDesc, numTokens) || (code && /^d\s*i\s*s\s*c\s*o\s*u\s*n\s*t$/i.test(code))) {
+      const amt = parseDiscountAmount(descLines, numTokens)
+      if (amt > 0) {
+        extractedDiscount = Math.round((extractedDiscount + amt) * 100) / 100
+      }
       continue
     }
 
@@ -2139,10 +2199,12 @@ export async function parseCustomerSOPDF(file: File): Promise<{
 
     const isStock = /[-_\s/]STOCK\b/i.test(code) || /[-_\s/]STOCK\b/i.test(itemDesc)
     const isLocal = !isStock && (
+      isLocalPurchaseProductCode(code) ||
       code.toUpperCase().startsWith('L') ||
       itemDesc.toUpperCase().includes('LOCALLY MADE') ||
       itemDesc.toUpperCase().includes('LOCAL')
     )
+    const extractedLCode = !isStock && isLocalPurchaseProductCode(code) ? code.toUpperCase() : undefined
 
     const detectedMake = ''
     const detectedSupplier = isStock ? 'STOCK' : (isLocal ? 'LOCAL UAE SUPPLIER' : '')
@@ -2169,6 +2231,7 @@ export async function parseCustomerSOPDF(file: File): Promise<{
       clientPoItemNo: clientPoItemNo || String(pos || items.length + 1),
       rate,
       purchaseType: isStock ? 'regular' : (isLocal ? 'local_purchase' : 'regular'),
+      lCode: extractedLCode,
       make: detectedMake,
       supplierName: detectedSupplier,
       countryOfOrigin: detectedCOO,
@@ -2202,6 +2265,7 @@ export async function parseCustomerSOPDF(file: File): Promise<{
           itemDescription: desc,
           requiredQty: 1,
           purchaseType: isLoc ? 'local_purchase' : 'regular',
+          lCode: isLoc && isLocalPurchaseProductCode(c) ? c : undefined,
           make: mMake,
           supplierName: isLoc ? 'LOCAL UAE SUPPLIER' : autoDetectSupplier(mMake, desc),
           countryOfOrigin: mCOO,
@@ -2243,6 +2307,7 @@ export async function parseCustomerSOPDF(file: File): Promise<{
     poNumber,
     soNumber,
     deliveryDate,
+    ...(extractedDiscount > 0 ? { discount: extractedDiscount } : {}),
     items,
     pdfBlobUrl: blobUrl,
     fileName: file.name

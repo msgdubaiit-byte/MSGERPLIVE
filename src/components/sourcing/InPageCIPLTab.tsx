@@ -156,6 +156,7 @@ export const InPageCIPLTab: React.FC<InPageCIPLTabProps> = ({
     paymentTerms,
     template,
     labelTemplate,
+    discount: worksheetData.discount,
     items: ciplItems,
     packages,
   }
@@ -379,7 +380,7 @@ export const InPageCIPLTab: React.FC<InPageCIPLTabProps> = ({
               <span>Create CIPL &amp; Packing Labels Workbench</span>
             </h1>
             <p className="text-xs text-slate-500">
-              {summary.totalPackages} Package(s) &bull; {summary.totalPieces} PCS &bull; Net: <strong>{summary.totalNetWeightKg.toFixed(2)} kg</strong> &bull; Gross: <strong>{summary.totalGrossWeightKg.toFixed(2)} kg</strong> &bull; Value: <strong>{payload.currency} {summary.totalAmount.toLocaleString(undefined, { minimumFractionDigits: 2 })}</strong>
+              {summary.totalPackages} Package(s) &bull; {summary.totalPieces} PCS &bull; Net: <strong>{summary.totalNetWeightKg.toFixed(2)} kg</strong> &bull; Gross: <strong>{summary.totalGrossWeightKg.toFixed(2)} kg</strong> &bull; {summary.discount > 0 && (<>Disc: <strong className="text-rose-600">-{payload.currency} {summary.discount.toLocaleString(undefined, { minimumFractionDigits: 2 })}</strong> &bull; </>)}Value: <strong>{payload.currency} {summary.totalAmount.toLocaleString(undefined, { minimumFractionDigits: 2 })}</strong>
             </p>
           </div>
         </div>

@@ -32,7 +32,7 @@ import {
   subscribeToRealtimeChanges
 } from './supabase'
 import * as XLSX from 'xlsx'
-import { autoDetectHSCode, autoDetectMake, autoDetectCountryOfOrigin, setSourcingDraftsCache } from './sourcingEngine'
+import { autoDetectHSCode, autoDetectMake, autoDetectCountryOfOrigin, setSourcingDraftsCache, isLocalPurchaseProductCode, resolveItemLCode } from './sourcingEngine'
 import { setLOCDraftsCache } from './locEngine'
 import { uploadToCloudinary, isCloudinaryConfigured } from './cloudinary'
 import { registerUploadedCertificate } from './certificateVault'
@@ -1276,6 +1276,7 @@ class DBService {
     order_type?: 'regular' | 'local_purchase'
     purchase_type?: 'regular' | 'local_purchase'
     required_delivery_date: string
+    discount?: number
     items: {
       item_id?: string
       item_code?: string
@@ -1367,12 +1368,10 @@ class DBService {
         item.is_local === true ||
         orderData.order_type === 'local_purchase' ||
         orderData.purchase_type === 'local_purchase' ||
-        /^L[-_0-9]/i.test(itemCode) ||
-        /LOCAL/i.test(itemCode) ||
-        itemCode.startsWith('L-')
+        isLocalPurchaseProductCode(itemCode)
       )
       const purchaseType: PurchaseType = isLocal ? 'local_purchase' : 'regular'
-      const lCode = item.l_code || (isLocal ? (itemCode.startsWith('L-') ? itemCode : `L-${itemCode.slice(0, 8)}-${idx + 1}`) : undefined)
+      const lCode = resolveItemLCode(itemCode, item.l_code) || (isLocal ? `L-${itemCode.slice(0, 8)}-${idx + 1}` : undefined)
 
       let allocatedQty = 0
       let lineStatus: 'Pending' | 'Allocated' = 'Pending'
@@ -1508,6 +1507,7 @@ class DBService {
       order_type: orderData.order_type || (soItems.some(i => i.is_local) ? 'local_purchase' : 'regular'),
       purchase_type: orderData.purchase_type || (soItems.some(i => i.is_local) ? 'local_purchase' : 'regular'),
       created_by: orderData.userEmail,
+      ...(orderData.discount && orderData.discount > 0 ? { discount: Math.round(orderData.discount * 100) / 100 } : {}),
       mtc_package_generated: false,
       po_document_name: orderData.po_document_name,
       po_document_url: orderData.po_document_url,
@@ -1578,6 +1578,7 @@ class DBService {
     customer_name?: string
     required_delivery_date?: string
     bapco_transmittal?: string
+    discount?: number
     items?: Partial<SalesOrderItem>[]
   }): { success: boolean; order?: SalesOrder; message?: string } {
     const order = this.orders.find(o => o.id === updatedData.id)
@@ -1590,6 +1591,10 @@ class DBService {
     if (updatedData.customer_name) order.customer_name = updatedData.customer_name.trim()
     if (updatedData.required_delivery_date) order.required_delivery_date = updatedData.required_delivery_date
     if (updatedData.bapco_transmittal !== undefined) order.bapco_transmittal = updatedData.bapco_transmittal
+    if (updatedData.discount !== undefined) {
+      const cleanDisc = Number(updatedData.discount) || 0
+      order.discount = cleanDisc > 0 ? Math.round(cleanDisc * 100) / 100 : undefined
+    }
 
     if (updatedData.items && updatedData.items.length > 0) {
       const remainingIds = new Set(updatedData.items.map(i => i.id).filter(Boolean))
@@ -2912,7 +2917,7 @@ class DBService {
 
   // Automatic Background Cloud & Backend Synchronization
   public startSupabaseAutoSync() {
-    if (typeof window === 'undefined') return
+    if (typeof window === 'undefined' || import.meta.env.MODE === 'test') return
     setTimeout(() => {
       if (getAuthToken()) {
         this.refreshFromBackend().catch(() => {})

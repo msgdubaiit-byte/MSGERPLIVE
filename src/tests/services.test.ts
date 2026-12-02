@@ -1,10 +1,23 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest'
+import fs from 'node:fs'
+import path from 'node:path'
 import * as XLSX from 'xlsx'
 import { db } from '../services/db'
 import { getAuthToken, setAuthToken, clearAuthToken, apiGet, apiPost } from '../services/api'
 import { vetHeatNumber, vetSalesOrder, runFullStockAudit, processChatQuery } from '../services/aiAssistantEngine'
 import { parseMSGDescription, parseExcelBuffer } from '../services/excelEngine'
-import { autoDetectHSCode, autoDetectMake, autoDetectCountryOfOrigin } from '../services/sourcingEngine'
+import { parseCustomerSOPDF } from '../services/pdfEngine'
+import {
+  autoDetectHSCode,
+  autoDetectMake,
+  autoDetectCountryOfOrigin,
+  generateNextPONumber,
+  groupItemsIntoPOOrders,
+  buildSupplierPOPdfBytes,
+  isLocalPurchaseProductCode,
+  resolveItemLCode,
+} from '../services/sourcingEngine'
+import { computeCIPLPackageSummaries } from '../services/ciplDocuments'
 import {
   encodeStaticAssetUrl,
   isValidPdfBytes,
@@ -206,5 +219,183 @@ describe('DBService Full Operational Lifecycle & Backend Sync', () => {
     const blobUrl = registerUploadedCertificate('HT-PDF-GOOD', pdfBytes, 'good.pdf', 'HT-PDF-GOOD')
     expect(blobUrl).toBeTruthy()
     expect(getUploadedCertificateBytes('HT-PDF-GOOD')).toEqual(pdfBytes)
+  })
+
+  it('generates non-colliding PO numbers, groups created POs per vendor/PO#, and renders valid PO PDF bytes', async () => {
+    expect(generateNextPONumber('LP-PO-2612-01', [])).toBe('LP-PO-2612-01')
+    expect(generateNextPONumber('LP-PO-2612-01', ['lp-po-2612-01', 'LP-PO-2612-02'])).toBe('LP-PO-2612-03')
+    expect(generateNextPONumber('PO-V1', ['PO-V1'])).toBe('PO-V2')
+    expect(generateNextPONumber('PO-VENDOR', ['PO-VENDOR'])).toBe('PO-VENDOR-02')
+
+    const sampleItems: any[] = [
+      { id: '1', sl_no: 1, client_po_item_no: '1', description: 'Item A1', qty: 2, uom: 'PCS', supplier_name: 'VENDOR 1', supplier_po_number: 'PO-V1', po_created: true, supplier_unit_price: 50, l_code: 'L-1', po_currency: 'AED' },
+      { id: '2', sl_no: 2, client_po_item_no: '2', description: 'Item A2', qty: 3, uom: 'PCS', supplier_name: 'VENDOR 1', supplier_po_number: 'PO-V1', po_created: true, supplier_unit_price: 20, l_code: 'L-2', po_currency: 'AED' },
+      { id: '3', sl_no: 3, client_po_item_no: '3', description: 'Item B1', qty: 4, uom: 'PCS', supplier_name: 'VENDOR 2', supplier_po_number: 'PO-V2', po_created: true, supplier_unit_price: 25, l_code: 'L-3', po_currency: 'AED' },
+      { id: '4', sl_no: 4, client_po_item_no: '4', description: 'Item A3', qty: 1, uom: 'PCS', supplier_name: 'VENDOR 1', supplier_po_number: 'PO-V1-B', po_created: true, supplier_unit_price: 80, l_code: 'L-4', po_currency: 'AED' },
+      { id: '5', sl_no: 5, client_po_item_no: '5', description: 'Rejected', qty: 1, uom: 'PCS', supplier_name: 'VENDOR 1', supplier_po_number: 'PO-V1', po_created: true, is_rejected: true },
+    ]
+    const groups = groupItemsIntoPOOrders(sampleItems, 'AED')
+    expect(groups).toHaveLength(3)
+    expect(groups[0]).toMatchObject({ poNumber: 'PO-V1', supplierName: 'VENDOR 1', itemCount: 2, totalQty: 5, totalAmount: 160 })
+    expect(groups[1]).toMatchObject({ poNumber: 'PO-V2', supplierName: 'VENDOR 2', itemCount: 1, totalQty: 4, totalAmount: 100 })
+    expect(groups[2]).toMatchObject({ poNumber: 'PO-V1-B', supplierName: 'VENDOR 1', itemCount: 1, totalQty: 1, totalAmount: 80 })
+
+    const pdf = await buildSupplierPOPdfBytes(groups[0].items, {
+      supplierName: groups[0].supplierName,
+      supplierPONumber: groups[0].poNumber,
+      currency: 'AED',
+      poDate: '2026-12-02',
+    })
+    expect(pdf.length).toBeGreaterThan(500)
+    expect(String.fromCharCode(...pdf.slice(0, 5))).toBe('%PDF-')
+  })
+
+  it('extracts L-Codes directly from uploaded Sales Order PDF item codes starting with L and classifies remaining -STOCK items as regular stock', async () => {
+    expect(isLocalPurchaseProductCode('LSNPL2515S160')).toBe(true)
+    expect(isLocalPurchaseProductCode('LEL9065S40WPB')).toBe(true)
+    expect(isLocalPurchaseProductCode('EL9080S40WPBBENKAN-STOCK')).toBe(false)
+    expect(resolveItemLCode('LSNPL2515S160')).toBe('LSNPL2515S160')
+    expect(resolveItemLCode('WN80150S80RFA105MFF-STOCK')).toBe('')
+
+    const soTestPdfPath = path.resolve(process.cwd(), 'Bugs/SO/MSG-1126-2233-SO-Test.pdf')
+    const bytes = fs.readFileSync(soTestPdfPath)
+    const file = new File([bytes], 'MSG-1126-2233-SO-Test.pdf', { type: 'application/pdf' })
+    const parsed = await parseCustomerSOPDF(file)
+
+    expect(parsed.soNumber).toBe('MSG-1126-2233')
+    expect(parsed.items).toHaveLength(10)
+
+    const localParsed = parsed.items.filter(it => it.itemCode.startsWith('L'))
+    const stockParsed = parsed.items.filter(it => !it.itemCode.startsWith('L'))
+    expect(localParsed).toHaveLength(7)
+    expect(stockParsed).toHaveLength(3)
+
+    for (const lp of localParsed) {
+      expect(lp.purchaseType).toBe('local_purchase')
+      expect(lp.lCode).toBe(lp.itemCode)
+    }
+    for (const sp of stockParsed) {
+      expect(sp.itemCode).toMatch(/-STOCK$/i)
+      expect(sp.purchaseType).toBe('regular')
+      expect(sp.lCode).toBeUndefined()
+    }
+
+    // Verify db.createSalesOrder keeps the exact SO item code as l_code without truncating/corrupting it
+    const orderRes = db.createSalesOrder({
+      customer_name: parsed.customerName || 'CREST SOLUTIONS FZE',
+      po_number: parsed.poNumber || 'CS/PO/1018',
+      so_number: 'SO-TEST-LCODE-2233',
+      required_delivery_date: '2026-12-20',
+      items: parsed.items.map(it => ({
+        item_code: it.itemCode,
+        item_description: it.itemDescription,
+        required_qty: it.requiredQty,
+        heat_number: it.heatNumber,
+        l_code: it.lCode,
+        purchase_type: it.purchaseType,
+        is_local: it.purchaseType === 'local_purchase',
+      })),
+      userEmail: 'admin@msgoilfield.ae',
+    })
+    expect(orderRes.success).toBe(true)
+    const line1 = orderRes.order!.items.find(i => i.item_code === 'LEL9065S40WPB')
+    const line5 = orderRes.order!.items.find(i => i.item_code === 'WN80150S80RFA105MFF-STOCK')
+    expect(line1?.l_code).toBe('LEL9065S40WPB')
+    expect(line1?.purchase_type).toBe('local_purchase')
+    expect(line5?.l_code).toBeUndefined()
+    expect(line5?.purchase_type).toBe('regular')
+
+    // Also verify LSNPL swage nipple codes in MSG-1026-2178-SO.pdf
+    const so2178Bytes = fs.readFileSync(path.resolve(process.cwd(), 'Bugs/SO/MSG-1026-2178-SO.pdf'))
+    const parsed2178 = await parseCustomerSOPDF(new File([so2178Bytes], 'MSG-1026-2178-SO.pdf', { type: 'application/pdf' }))
+    const swageItem = parsed2178.items.find(it => it.itemCode === 'LSNPL2515S160')
+    expect(swageItem).toBeTruthy()
+    expect(swageItem?.purchaseType).toBe('local_purchase')
+    expect(swageItem?.lCode).toBe('LSNPL2515S160')
+  })
+
+  it('extracts customer DISCOUNT row from SO PDF without adding it as a line item and deducts it from client invoice totals', async () => {
+    const soWithDiscBytes = fs.readFileSync(path.resolve(process.cwd(), 'Bugs/SO/MSG-1126-2254-SO.pdf'))
+    const parsedDisc = await parseCustomerSOPDF(new File([soWithDiscBytes], 'MSG-1126-2254-SO.pdf', { type: 'application/pdf' }))
+
+    expect(parsedDisc.soNumber).toBe('MSG-1126-2254')
+    expect(parsedDisc.items).toHaveLength(48)
+    expect(parsedDisc.items.some(it => /discount/i.test(it.itemDescription) || /discount/i.test(it.itemCode))).toBe(false)
+    expect(parsedDisc.discount).toBe(3250)
+
+    const itemsSubtotal = parsedDisc.items.reduce((sum, it) => sum + (it.requiredQty || 1) * (it.rate || 0), 0)
+    expect(Math.round((itemsSubtotal - (parsedDisc.discount || 0)) * 100) / 100).toBe(180000)
+
+    // Non-discount SO should remain clean with discount undefined
+    const soNoDiscBytes = fs.readFileSync(path.resolve(process.cwd(), 'Bugs/SO/MSG-1126-2227-SO.pdf'))
+    const parsedNoDisc = await parseCustomerSOPDF(new File([soNoDiscBytes], 'MSG-1126-2227-SO.pdf', { type: 'application/pdf' }))
+    expect(parsedNoDisc.discount).toBeUndefined()
+
+    // Persist & update discount on SalesOrder and verify CIPL invoice totals deduct discount
+    const created = db.createSalesOrder({
+      customer_name: parsedDisc.customerName || 'SPEC OIL & GAS FZCO',
+      po_number: parsedDisc.poNumber || 'PO-08057',
+      so_number: 'SO-DISC-TEST-2254',
+      required_delivery_date: '2026-12-20',
+      discount: parsedDisc.discount,
+      items: parsedDisc.items.slice(0, 2).map(it => ({
+        item_code: it.itemCode,
+        item_description: it.itemDescription,
+        required_qty: it.requiredQty,
+        unit_price: it.rate,
+      })),
+      userEmail: 'admin@msgoilfield.ae',
+    })
+    expect(created.success).toBe(true)
+    expect(created.order?.discount).toBe(3250)
+
+    const ciplSummary = computeCIPLPackageSummaries({
+      client: 'SPEC OIL & GAS FZCO',
+      consigneeAddress: 'Dubai',
+      poNumber: 'PO-08057',
+      msgRef: 'MSG-1126-2254',
+      invoiceNumber: 'INV-2254',
+      invoiceDate: '2026-12-02',
+      currency: 'AED',
+      template: 'standard',
+      labelTemplate: 'warehouse_standard',
+      discount: 3250,
+      items: [
+        {
+          id: '1',
+          sl_no: 1,
+          client_po_item_no: '1',
+          description: 'Item 1',
+          qty: 10,
+          uom: 'PCS',
+          heat_number: 'H1',
+          certificate_number: 'MTC-1',
+          make: 'BENKAN',
+          remarks: '',
+          supplier_name: 'STOCK',
+          supplier_po_number: '',
+          hs_code: '73079300',
+          country_of_origin: 'Thailand',
+          unit_price: 500,
+          total_price: 5000,
+          unit_weight_kg: 1,
+          total_net_weight_kg: 10,
+          total_gross_weight_kg: 11,
+          package_no: '1',
+        },
+      ],
+      packages: [
+        {
+          id: 'PKG-1',
+          packageNo: '1',
+          packageType: 'PALLET',
+          dimensions: '100x100x80',
+          tareWeightKg: 10,
+        },
+      ],
+    })
+    expect(ciplSummary.subtotalAmount).toBe(5000)
+    expect(ciplSummary.discount).toBe(3250)
+    expect(ciplSummary.totalAmount).toBe(1750)
   })
 })

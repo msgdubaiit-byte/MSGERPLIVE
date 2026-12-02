@@ -32,6 +32,7 @@ export interface SourcingLineItem {
   id: string
   sl_no: number
   client_po_item_no: string
+  item_code?: string
   description: string
   qty: number | string
   split_qty?: string
@@ -63,6 +64,12 @@ export interface SourcingLineItem {
   supplier_total_price?: number
   po_ordered_qty?: number
   po_created?: boolean
+  po_date?: string
+  po_delivery_date?: string
+  po_payment_terms?: string
+  po_delivery_location?: string
+  po_currency?: 'AED' | 'USD'
+  po_notes?: string
   is_rejected?: boolean
   rejection_reason?: string
   rejected_at?: string
@@ -83,12 +90,61 @@ export interface MasterStockCheckLot {
   l_code?: string
 }
 
+export interface OrderAllocationCheck {
+  sales_order_item_id?: string
+  so_item_id?: string
+  allocation_status?: string
+  allocated_qty?: number
+}
+
+export function isExplicitStockItemCode(itemCode?: string | null): boolean {
+  const code = String(itemCode || '').trim().toUpperCase()
+  if (!code) return false
+  return /(?:^|[-_])STOCK$/i.test(code) || code.includes('-STOCK') || code.includes('_STOCK')
+}
+
+export function isLocalPurchaseItem(item?: {
+  item_code?: string
+  description?: string
+  item_description?: string
+  supplier_name?: string
+  supplier_po_number?: string
+  remarks?: string
+  l_code?: string
+  is_local?: boolean
+  purchase_type?: string
+  is_machined?: boolean
+} | null): boolean {
+  if (!item) return false
+  if (
+    item.is_local === true ||
+    item.purchase_type === 'local_purchase' ||
+    Boolean((item.l_code || '').trim()) ||
+    isLocalPurchaseProductCode(item.item_code) ||
+    (item.supplier_po_number || '').trim().toUpperCase().startsWith('LP-') ||
+    (item.supplier_name || '').trim().toUpperCase().includes('LOCAL') ||
+    (item.remarks || '').toLowerCase().includes('local purchase')
+  ) {
+    return true
+  }
+  if (isExplicitStockItemCode(item.item_code) || (item.supplier_name || '').trim().toUpperCase() === 'STOCK') {
+    return false
+  }
+  const descAndRemarks = `${item.description || item.item_description || ''} ${item.remarks || ''}`
+  return (
+    Boolean(item.is_machined) ||
+    isMeaningfulItem({ description: item.description || item.item_description, remarks: item.remarks }) ||
+    /\bNON[-\s]?STOCK\b/i.test(descAndRemarks)
+  )
+}
+
 /**
  * Returns remaining pending quantity eligible for Create Purchase Order.
  * Stock items, rejected items, and items already fully included in a created PO return 0.
  */
 export function getRemainingPurchaseQty(
   item: {
+    id?: string
     qty?: number | string
     heat_number?: string
     item_code?: string
@@ -100,14 +156,16 @@ export function getRemainingPurchaseQty(
     l_code?: string
     is_local?: boolean
     purchase_type?: string
+    is_machined?: boolean
     po_ordered_qty?: number
     po_created?: boolean
     is_rejected?: boolean
   },
-  masterStock: MasterStockCheckLot[] = []
+  masterStock: MasterStockCheckLot[] = [],
+  activeOrderAllocations: OrderAllocationCheck[] = []
 ): number {
   if (!item) return 0
-  if (isItemAvailableInStock(item, masterStock)) return 0
+  if (isItemAvailableInStock(item, masterStock, activeOrderAllocations)) return 0
   if (item.po_created || item.is_rejected) return 0
   const total = extractQtyNumber(item.qty)
   if (total <= 0) return 0
@@ -120,8 +178,232 @@ export function getRemainingPurchaseQty(
  * Items that are available in stock are ineligible for Local Purchase; only non-stock items
  * (and existing Local Purchase lines) may be procured via Local Purchase with an L-Code.
  */
+const STOCK_CHECK_DN_TO_INCH: Record<string, string> = {
+  '15': '0.5',
+  '20': '0.75',
+  '25': '1',
+  '30': '1.25',
+  '32': '1.25',
+  '40': '1.5',
+  '50': '2',
+  '65': '2.5',
+  '80': '3',
+  '100': '4',
+  '125': '5',
+  '150': '6',
+  '200': '8',
+  '250': '10',
+  '300': '12',
+  '350': '14',
+  '400': '16',
+  '450': '18',
+  '500': '20',
+  '600': '24',
+}
+
+const VALID_SPEC_NPS_SIZES = new Set([
+  '0.25', '0.375', '0.5', '0.75', '1', '1.25', '1.5', '2', '2.5', '3',
+  '3.5', '4', '5', '6', '8', '10', '12', '14', '16', '18', '20', '24',
+])
+
+function normalizeSpecSizeToken(raw: string): string {
+  const s = raw.trim()
+  if (s === '1.12') return '1.5'
+  if (s.includes('.')) {
+    return s.replace(/0+$/, '').replace(/\.$/, '')
+  }
+  return s
+}
+
+export function extractNormalizedSize(text?: string | null): string | null {
+  if (!text) return null
+  let t = String(text).toUpperCase()
+  t = t.replace(/\b(\d+)\s*[-\s.]\s*1\/2\b/g, (_m, w) => String(parseInt(w, 10) + 0.5))
+  t = t.replace(/\b(\d+)\s*[-\s.]\s*1\/4\b/g, (_m, w) => String(parseInt(w, 10) + 0.25))
+  t = t.replace(/\b(\d+)\s*[-\s.]\s*3\/4\b/g, (_m, w) => String(parseInt(w, 10) + 0.75))
+  t = t.replace(/3\/4/g, '0.75').replace(/1\/2/g, '0.5').replace(/1\/4/g, '0.25').replace(/3\/8/g, '0.375')
+  t = t.replace(/^\s*\d+\s*-\s*/, '')
+  t = t.replace(/\b(?:HN|HEAT|HT)\s*[-:#]?\s*(?:NO\.?\s*)?[A-Z0-9-]+\b/g, ' ')
+  t = t.replace(/\b(?:150|300|600|900|1500|2500|3000|6000|9001500)\s*(?:#|LBS?)\b/g, ' ')
+  t = t.replace(/\bCL\.?\s*(?:150|300|600|900|1500|2500|3000)\b/g, ' ')
+  t = t.replace(/\b(?:B16\.\d+|B36\.\d+|SP-\d+|A105N?|SA\s*105N?|A106\s*GR\.?\s*B?|A234|A403|A420|A860|A182|WPL6|WPHY\d+|WP304\/?304L?|WP316\/?316L?|F304\/?304L?|F316\/?316L?|SS316L?|WPB)\b/g, ' ')
+  t = t.replace(/\b(?:SCH\.?\s*\d+[A-Z]*|S\.?\d+[A-Z]*|90\s*DEG|45\s*DEG|180\s*DEG|90EL|45EL)\b/g, ' ')
+  t = t.replace(/\(QTY-\d+\)|\bQTY[-\s]*\d+\b|\(\d+NOS\)/g, ' ')
+  t = t.replace(/\bDN\s*(\d+)\b/g, (_m, dn) => ` ${STOCK_CHECK_DN_TO_INCH[dn] || dn}IN `)
+
+  const twoDim = t.match(/(\d+(?:\.\d+)?)\s*(?:["\u201d']|''|IN(?:CH)?)?\s*[X\u00d7]\s*(\d+(?:\.\d+)?)\s*(?:["\u201d']|''|IN(?:CH)?)?/)
+  if (twoDim) {
+    const a = normalizeSpecSizeToken(twoDim[1])
+    const b = normalizeSpecSizeToken(twoDim[2])
+    if (VALID_SPEC_NPS_SIZES.has(a) && VALID_SPEC_NPS_SIZES.has(b)) {
+      return `${a}x${b}`
+    }
+  }
+
+  const explicitInch = t.match(/\b(\d+(?:\.\d+)?)\s*(?:["\u201d']|''|IN(?:CH)?\b)/)
+  if (explicitInch) {
+    const n = normalizeSpecSizeToken(explicitInch[1])
+    if (VALID_SPEC_NPS_SIZES.has(n)) return n
+  }
+
+  const tokens = t.match(/(?<![A-Z0-9.])(\d+(?:\.\d+)?)(?![A-Z0-9.])/g) || []
+  for (const tok of tokens) {
+    const n = normalizeSpecSizeToken(tok)
+    if (VALID_SPEC_NPS_SIZES.has(n)) return n
+  }
+
+  return null
+}
+
+export interface ItemSpecSignature {
+  size: string | null
+  fittingType: string | null
+  scheduleOrClass: string | null
+  grade: string | null
+}
+
+export function parseItemSpecSignature(text?: string | null): ItemSpecSignature {
+  const raw = String(text || '').toUpperCase().replace(/\s+/g, ' ').trim()
+  if (!raw) return { size: null, fittingType: null, scheduleOrClass: null, grade: null }
+
+  const size = extractNormalizedSize(raw)
+
+  let fittingType: string | null = null
+  if (/\bCONC?\.?\s*RED|\bRED\.?\s*CONC|\bCONCENTRIC\s+RED|\bRC\s+(?:WPB|WPL6|A|S\d|\d)|^(?:\d+-)?RC\b|\bL?CR\d/i.test(raw)) {
+    fittingType = 'CONC_RED'
+  } else if (/\bECC?\.?\s*RED|\bRED\.?\s*ECC|\bECCENTRIC\s+RED|\bER\s+(?:WPB|WPL6|A|S\d|\d)|^(?:\d+-)?ER\b|\bL?ER\d/i.test(raw)) {
+    fittingType = 'ECC_RED'
+  } else if (/\bRED\.?\s*TEE\b|\bREDUCING\s+TEE\b|\bRT\s+(?:WPB|WPL6|A)|^(?:\d+-)?RT\b|\bL?RT\d/i.test(raw)) {
+    fittingType = 'RED_TEE'
+  } else if (/\bEQUAL\s+TEE\b|\bTEE\b|\bT\s+(?:WPB|WPL6|F\d+|SS)|^(?:\d+-)?T\s+|\bL?TEE\d/i.test(raw)) {
+    fittingType = 'EQUAL_TEE'
+  } else if (/\b45\s*DEG\b|\bEL(?:BOW)?\s*45\b|\b45EL\b|\bL?EL45\b/i.test(raw)) {
+    fittingType = 'ELBOW_45'
+  } else if (/\b90\s*DEG\b|\bEL(?:BOW)?\s*90\b|\b90EL\b|\bL?EL90\b|\bELBOW\b/i.test(raw)) {
+    fittingType = 'ELBOW_90'
+  } else if (/\bCAP\b|\bCA\s+(?:WPB|WPL6)\b/i.test(raw)) {
+    fittingType = 'CAP'
+  } else if (/\bBLIND\b|\bBL\s+IND\b|\bLBL\d/i.test(raw)) {
+    fittingType = 'BLIND_FLANGE'
+  } else if (/\bSWRF\b|\bSW\s*RF\b|\bSOCKET\s*WELD\s+FLANGE\b|\bSOCKETWELD\s+FLANGE\b|\bL?SW\d/i.test(raw)) {
+    fittingType = 'SWRF_FLANGE'
+  } else if (/\bWNRF\b|\bWELD\s*NECK\b|\bORIFICE\s+FLANGE\b|\bL?WN\d/i.test(raw)) {
+    fittingType = 'WNRF_FLANGE'
+  } else if (/\bSLIP[\s-]*ON\b|\bSORF\b/i.test(raw)) {
+    fittingType = 'SO_FLANGE'
+  } else if (/\bFLANGE\b/i.test(raw)) {
+    fittingType = 'FLANGE'
+  } else if (/\bSOCKOLET\b|\bL?SO\d/i.test(raw)) {
+    fittingType = 'SOCKOLET'
+  } else if (/\bWELDOLET\b|\bL?WO\d/i.test(raw)) {
+    fittingType = 'WELDOLET'
+  } else if (/\bTHREADOLET\b|\bL?TO\d/i.test(raw)) {
+    fittingType = 'THREADOLET'
+  } else if (/\bCOUPLING\b|\bCPL\b/i.test(raw)) {
+    fittingType = 'COUPLING'
+  } else if (/\bUNION\b/i.test(raw)) {
+    fittingType = 'UNION'
+  } else if (/\bPLUG\b/i.test(raw)) {
+    fittingType = 'PLUG'
+  } else if (/\bNIPPLE\b|\bNPL\b/i.test(raw)) {
+    fittingType = 'NIPPLE'
+  } else if (/\bPIPE\b|\bLPIPE\b/i.test(raw)) {
+    fittingType = 'PIPE'
+  }
+
+  let scheduleOrClass: string | null = null
+  const clsMatch = raw.match(/\b(150|300|600|900|1500|2500|3000|6000|9000)\s*(?:#|LBS?)\b/) || raw.match(/\bCL\.?\s*(150|300|600|900|1500|2500|3000)\b/)
+  const schMatch = raw.match(/\b(?:SCH\.?|S\.?)\s*(10S?|20|40S?|80S?|160|STD|XS|XXS)\b/) || raw.match(/\b(XXS|XS|STD|S10S|S40S|S80S|S40|S80|S160)\b/)
+  const classPart = clsMatch ? `${clsMatch[1]}#` : ''
+  let schPart = schMatch ? schMatch[1] : ''
+  if (schPart === 'STD' || schPart === 'S40') schPart = '40'
+  if (schPart === 'XS' || schPart === 'S80') schPart = '80'
+  if (schPart === 'S40S') schPart = '40S'
+  if (schPart === 'S80S') schPart = '80S'
+  if (schPart === 'S10S') schPart = '10S'
+  if (schPart === 'S160') schPart = '160'
+  if (classPart || schPart) {
+    scheduleOrClass = [classPart, schPart ? `SCH${schPart}` : ''].filter(Boolean).join('|')
+  }
+
+  let grade: string | null = null
+  if (/\bWPL6\b|\bA350\s*(?:GR\.?)?\s*LF2\b|\bLF2\b/i.test(raw)) grade = 'LTCS'
+  else if (/\b316L?\b|\bF316/i.test(raw)) grade = 'SS316'
+  else if (/\b304L?\b|\bF304/i.test(raw)) grade = 'SS304'
+  else if (/\bWPHY\d*\b/i.test(raw)) grade = 'WPHY'
+  else if (/\bWPB\b|\bA234\b/i.test(raw)) grade = 'WPB'
+  else if (/\bA105N?\b/i.test(raw)) grade = 'A105'
+  else if (/\bA106\b/i.test(raw)) grade = 'A106'
+
+  return { size, fittingType, scheduleOrClass, grade }
+}
+
+export function areItemSpecsCompatible(aText?: string | null, bText?: string | null): boolean {
+  const a = parseItemSpecSignature(aText)
+  const b = parseItemSpecSignature(bText)
+
+  // Sizes must match whenever both specify a size (or when target specifies a size)
+  if (a.size && b.size && a.size !== b.size) return false
+  if (a.size && !b.size) return false
+
+  // Fitting categories must match when both are known (e.g. CONC_RED != ECC_RED != EQUAL_TEE, SWRF != WNRF)
+  if (a.fittingType && b.fittingType && a.fittingType !== b.fittingType) return false
+
+  // Schedule / rating parts must match when both specify one
+  if (a.scheduleOrClass && b.scheduleOrClass) {
+    const aParts = a.scheduleOrClass.split('|')
+    const bParts = b.scheduleOrClass.split('|')
+    const aCls = aParts.find(p => p.endsWith('#'))
+    const bCls = bParts.find(p => p.endsWith('#'))
+    const aSch = aParts.find(p => p.startsWith('SCH'))
+    const bSch = bParts.find(p => p.startsWith('SCH'))
+    if (aCls && bCls && aCls !== bCls) return false
+    if (aSch && bSch && aSch !== bSch) return false
+  }
+
+  // Material grade must match when both specify one (WPB != LTCS/WPL6 != SS316)
+  if (a.grade && b.grade && a.grade !== b.grade) return false
+
+  return Boolean(a.size || a.fittingType)
+}
+
+export function isLocalPurchaseProductCode(itemCode?: string | null): boolean {
+  const code = String(itemCode || '').trim().toUpperCase()
+  if (!code) return false
+  if (code.endsWith('-STOCK') || code.includes('STOCK')) return false
+  if (
+    code.startsWith('LOT-') ||
+    code.startsWith('ITEM-') ||
+    code.startsWith('GENERIC') ||
+    /^(?:LINE|LOCATION|LN)(?:[-_0-9]|$)/.test(code)
+  ) {
+    return false
+  }
+  return (
+    code.startsWith('L-') ||
+    code.startsWith('L_') ||
+    /^LOC(?:[-_0-9]|$)/.test(code) ||
+    /^L[A-Z0-9_-]{3,}$/.test(code)
+  )
+}
+
+/**
+ * Resolves the L-Code for a line item: uses an explicit saved L-Code if present,
+ * otherwise extracts the L-prefixed item_code from the Sales Order when applicable.
+ */
+export function resolveItemLCode(itemCode?: string | null, existingLCode?: string | null): string {
+  const explicit = String(existingLCode || '').trim()
+  if (explicit) return explicit
+  const code = String(itemCode || '').trim()
+  if (isLocalPurchaseProductCode(code)) {
+    return code.toUpperCase()
+  }
+  return ''
+}
+
 export function isItemAvailableInStock(
   item: {
+    id?: string
     heat_number?: string
     item_code?: string
     description?: string
@@ -132,65 +414,101 @@ export function isItemAvailableInStock(
     l_code?: string
     is_local?: boolean
     purchase_type?: string
+    is_machined?: boolean
   },
-  masterStock: MasterStockCheckLot[] = []
+  masterStock: MasterStockCheckLot[] = [],
+  activeOrderAllocations: OrderAllocationCheck[] = []
 ): boolean {
   if (!item) return false
 
-  // Already designated as a Local Purchase item -> keep eligible/editable in Local Purchase
+  // Already designated as a Local Purchase item or explicit L-prefixed product code -> keep in Local Purchase
   if (
     item.is_local === true ||
     item.purchase_type === 'local_purchase' ||
     Boolean((item.l_code || '').trim()) ||
+    isLocalPurchaseProductCode(item.item_code) ||
     (item.supplier_po_number || '').trim().toUpperCase().startsWith('LP-') ||
+    (item.supplier_name || '').trim().toUpperCase().includes('LOCAL') ||
     (item.remarks || '').toLowerCase().includes('local purchase')
   ) {
     return false
   }
 
+  // Explicitly allocated to warehouse stock on the active order
+  if (
+    item.id &&
+    activeOrderAllocations.some(
+      a =>
+        (a.sales_order_item_id === item.id || a.so_item_id === item.id) &&
+        a.allocation_status !== 'Released' &&
+        Number(a.allocated_qty || 0) > 0
+    )
+  ) {
+    return true
+  }
+
+  const supp = (item.supplier_name || '').trim().toUpperCase()
+  if (isExplicitStockItemCode(item.item_code) || supp === 'STOCK') {
+    return true
+  }
+
   const heat = (item.heat_number || '').trim()
   const hasHeat = Boolean(heat && heat !== '-' && heat.toUpperCase() !== 'N/A')
   const regularLots = masterStock.filter(l => l.purchase_type !== 'local_purchase')
+  const hasStockInLot = (l: MasterStockCheckLot) =>
+    (l.available_qty ?? 0) > 0 || (l.physical_qty ?? 0) > 0
 
-  // 1. Check matching lot by Heat Number in Master Stock
+  // 1. Check matching lot by Heat Number in Master Stock (including allocated lots where available_qty=0 & physical_qty>0)
   if (hasHeat) {
     const heatMatches = regularLots.filter(
       l => (l.heat_number || '').trim().toUpperCase() === heat.toUpperCase()
     )
-    if (heatMatches.length > 0) {
-      return heatMatches.some(l => (l.available_qty ?? l.physical_qty ?? 0) > 0)
+    if (heatMatches.some(hasStockInLot)) {
+      return true
     }
   }
 
-  // 2. Check matching lot by Item Code or normalized Description in Master Stock
+  // 2. Check matching lot by exact Item Code or full compatible spec in Master Stock
   const itemCode = (item.item_code || '').trim().toUpperCase()
   const desc = (item.description || item.item_description || '').trim().toUpperCase()
-  const descPrefix = desc.replace(/\s+/g, ' ').slice(0, 28)
+  const isMachinedOrNonStock =
+    Boolean(item.is_machined) ||
+    isMeaningfulItem({ description: desc, remarks: item.remarks }) ||
+    /\bNON[-\s]?STOCK\b/i.test(desc)
 
   const itemMatches = regularLots.filter(l => {
     const lotCode = (l.item_code || '').trim().toUpperCase()
     if (itemCode && lotCode && itemCode !== 'GENERIC-ITEM' && !itemCode.startsWith('ITEM-') && lotCode === itemCode) {
       return true
     }
-    if (descPrefix.length >= 8) {
-      const lotDesc = (l.item_description || '').trim().toUpperCase().replace(/\s+/g, ' ')
-      if (lotDesc && (lotDesc === desc || lotDesc.includes(descPrefix) || desc.includes(lotDesc.slice(0, 28)))) {
-        return true
-      }
-    }
-    return false
+    const lotDesc = (l.item_description || '').trim().toUpperCase().replace(/\s+/g, ' ')
+    if (!desc || !lotDesc) return false
+    if (lotDesc === desc.replace(/\s+/g, ' ')) return true
+    return areItemSpecsCompatible(desc, `${lotCode} ${lotDesc}`)
   })
 
-  if (itemMatches.length > 0) {
-    return itemMatches.some(l => (l.available_qty ?? l.physical_qty ?? 0) > 0)
+  if (!isMachinedOrNonStock && itemMatches.some(hasStockInLot)) {
+    return true
   }
 
-  // 3. Fallback when Master Stock lots aren't loaded:
-  // If marked as STOCK or already assigned a non-local stock heat, treat as in-stock.
-  const supp = (item.supplier_name || '').trim().toUpperCase()
-  if (supp === 'STOCK') return true
-  if (hasHeat && (!supp || supp.includes('BENKAN') || supp.includes('DELCORTE') || supp.includes('METALFAR') || supp.includes('MELESI') || supp.includes('ULMA'))) {
-    return true
+  // 3. Fallback for standard mill/stock heats on non-machined items (e.g. Benkan/Melesi/Delcorte/Metalfar/Ulma/Chero/Omsa)
+  if (hasHeat && !isMachinedOrNonStock) {
+    const isBenkanHeat = /^(68C|68[0-9]|67C|67[0-9]|65P|65N|65[0-9]|62C|62E|61G)/i.test(heat)
+    const isMillSupplier =
+      !supp ||
+      supp.includes('BENKAN') ||
+      supp.includes('DELCORTE') ||
+      supp.includes('METALFAR') ||
+      supp.includes('MELESI') ||
+      supp.includes('ULMA') ||
+      supp.includes('CHERO') ||
+      supp.includes('OMSA') ||
+      supp.includes('WMASS') ||
+      supp.includes('BOTHWELL') ||
+      supp.includes('KITZ')
+    if (isBenkanHeat || isMillSupplier) {
+      return true
+    }
   }
 
   return false
@@ -199,10 +517,18 @@ export function isItemAvailableInStock(
 export function buildLCodeOptions(
   localPurchases: { l_code?: string; supplier_name?: string; item_code?: string }[] = [],
   lots: { l_code?: string; purchase_type?: string }[] = [],
-  suggestedCode?: string
+  suggestedCode?: string,
+  soItemCode?: string
 ): { code: string; label: string }[] {
   const seen = new Set<string>()
   const options: { code: string; label: string }[] = []
+
+  const cleanSOItemCode = String(soItemCode || '').trim()
+  if (isLocalPurchaseProductCode(cleanSOItemCode)) {
+    const upper = cleanSOItemCode.toUpperCase()
+    seen.add(upper)
+    options.push({ code: upper, label: `${upper} (SO Item Code)` })
+  }
 
   for (const lp of localPurchases) {
     const code = (lp.l_code || '').trim()
@@ -229,6 +555,129 @@ export function buildLCodeOptions(
   return options
 }
 
+export interface CreatedPurchaseOrderGroup {
+  key: string
+  poNumber: string
+  supplierName: string
+  items: SourcingLineItem[]
+  itemCount: number
+  totalQty: number
+  totalAmount: number
+  currency: 'AED' | 'USD'
+  poDate: string
+  deliveryDate: string
+  paymentTerms: string
+  deliveryLocation: string
+  notes: string
+  mtcAttachedCount: number
+}
+
+/** Returns default PO prefix with zero-padded YYMM, e.g. LP-PO-2612-01. */
+export function getDefaultPOPrefix(date: Date = new Date()): string {
+  const yy = String(date.getFullYear()).slice(-2)
+  const mm = String(date.getMonth() + 1).padStart(2, '0')
+  return `LP-PO-${yy}${mm}-01`
+}
+
+/**
+ * Generates the next unused PO number starting from baseOrPrefix,
+ * guaranteeing uniqueness against usedPONumbers (case-insensitive).
+ */
+export function generateNextPONumber(
+  baseOrPrefix: string,
+  usedPONumbers: Iterable<string>
+): string {
+  const used = new Set<string>()
+  for (const po of usedPONumbers) {
+    const clean = String(po || '').trim().toUpperCase()
+    if (clean) used.add(clean)
+  }
+
+  let candidate = (baseOrPrefix || '').trim() || getDefaultPOPrefix()
+  if (!used.has(candidate.toUpperCase())) {
+    return candidate
+  }
+
+  const match = candidate.match(/^(.*?)(\d+)$/)
+  const prefix = match ? match[1] : `${candidate}-`
+  let num = match ? Number(match[2]) + 1 : 2
+  const width = match ? match[2].length : 2
+
+  for (let i = 0; i < 10000; i++) {
+    const nextCandidate = `${prefix}${String(num).padStart(width, '0')}`
+    if (!used.has(nextCandidate.toUpperCase())) {
+      return nextCandidate
+    }
+    num++
+  }
+  return `${prefix}${Date.now()}`
+}
+
+/**
+ * Groups ordered supplier line items into distinct Purchase Orders keyed by (poNumber, supplierName).
+ */
+export function groupItemsIntoPOOrders(
+  items: SourcingLineItem[],
+  fallbackCurrency: 'AED' | 'USD' = 'AED'
+): CreatedPurchaseOrderGroup[] {
+  const orderedLines = (items || []).filter(it => {
+    const supp = (it.supplier_name || '').trim()
+    return (
+      !it.is_rejected &&
+      supp.length > 0 &&
+      supp.toUpperCase() !== 'STOCK' &&
+      (it.po_created || Boolean((it.supplier_po_number || '').trim()))
+    )
+  })
+
+  const groupMap = new Map<string, CreatedPurchaseOrderGroup>()
+
+  for (const it of orderedLines) {
+    const supp = it.supplier_name.trim()
+    const poNum = (it.supplier_po_number || '').trim() || 'PO-PENDING'
+    const key = `${poNum.toUpperCase()}:::${supp.toUpperCase()}`
+    const qty = extractQtyNumber(it.qty)
+    const unitP = Number(it.supplier_unit_price ?? it.unit_price ?? 0)
+    const lineTotal = Math.round(qty * unitP * 100) / 100
+
+    let group = groupMap.get(key)
+    if (!group) {
+      group = {
+        key,
+        poNumber: poNum,
+        supplierName: supp,
+        items: [],
+        itemCount: 0,
+        totalQty: 0,
+        totalAmount: 0,
+        currency: it.po_currency || fallbackCurrency,
+        poDate: it.po_date || '',
+        deliveryDate: it.po_delivery_date || '',
+        paymentTerms: it.po_payment_terms || '',
+        deliveryLocation: it.po_delivery_location || '',
+        notes: it.po_notes || '',
+        mtcAttachedCount: 0,
+      }
+      groupMap.set(key, group)
+    }
+
+    group.items.push(it)
+    group.itemCount += 1
+    group.totalQty = Math.round((group.totalQty + qty) * 100) / 100
+    group.totalAmount = Math.round((group.totalAmount + lineTotal) * 100) / 100
+    if (!group.poDate && it.po_date) group.poDate = it.po_date
+    if (!group.deliveryDate && it.po_delivery_date) group.deliveryDate = it.po_delivery_date
+    if (!group.paymentTerms && it.po_payment_terms) group.paymentTerms = it.po_payment_terms
+    if (!group.deliveryLocation && it.po_delivery_location) group.deliveryLocation = it.po_delivery_location
+    if (!group.notes && it.po_notes) group.notes = it.po_notes
+    if ((it.heat_number || '').trim() && (it.certificate_number || '').trim()) {
+      group.mtcAttachedCount += 1
+    }
+  }
+
+  return Array.from(groupMap.values())
+}
+
 export interface SourcingWorksheetData {
   id?: string
   client: string
@@ -243,6 +692,7 @@ export interface SourcingWorksheetData {
   payment_terms?: string
   invoice_number?: string
   bapco_transmittal?: string
+  discount?: number
   items: SourcingLineItem[]
   filter_machined_only?: boolean
   use_supplier_po?: boolean
@@ -1244,9 +1694,53 @@ export async function generateCIPLLogisticWorkbook(data: SourcingWorksheetData):
     })
   }
 
-  // Total Row
+  // Total Row (deduct customer discount if applicable)
   const firstInvR = invItemRows[0] || (startRowInv + 2)
   const lastInvR = invItemRows[invItemRows.length - 1] || (startRowInv + 2)
+  const discountAmt = Math.max(0, Number(data.discount || 0))
+  const netTotalAmt = Math.max(0, Math.round((grandTotalAmt - discountAmt) * 100) / 100)
+
+  let subTotRowNum: number | null = null
+  let discRowNum: number | null = null
+  if (discountAmt > 0) {
+    subTotRowNum = currRowInv
+    wsInv.mergeCells(`A${currRowInv}:B${currRowInv}`)
+    const cSubLbl = wsInv.getCell(`A${currRowInv}`)
+    cSubLbl.value = 'SUB TOTAL'
+    cSubLbl.font = fDataBold
+    cSubLbl.alignment = { horizontal: 'right', vertical: 'middle' }
+    const cSubCur = wsInv.getCell(`G${currRowInv}`)
+    cSubCur.value = currency
+    cSubCur.font = fDataBold
+    cSubCur.alignment = { horizontal: 'center', vertical: 'middle' }
+    const cSubVal = wsInv.getCell(`H${currRowInv}`)
+    cSubVal.value = { formula: `SUM(H${firstInvR}:H${lastInvR})` }
+    cSubVal.font = fDataBold
+    cSubVal.alignment = { horizontal: 'right', vertical: 'middle' }
+    cSubVal.numFmt = '0.00'
+    applyRegionBorders(wsInv, currRowInv, 1, currRowInv, 8, thinBorder)
+    wsInv.getRow(currRowInv).height = 20
+    currRowInv++
+
+    discRowNum = currRowInv
+    wsInv.mergeCells(`A${currRowInv}:B${currRowInv}`)
+    const cDiscLbl = wsInv.getCell(`A${currRowInv}`)
+    cDiscLbl.value = 'LESS: CUSTOMER DISCOUNT'
+    cDiscLbl.font = fDataBold
+    cDiscLbl.alignment = { horizontal: 'right', vertical: 'middle' }
+    const cDiscCur = wsInv.getCell(`G${currRowInv}`)
+    cDiscCur.value = currency
+    cDiscCur.font = fDataBold
+    cDiscCur.alignment = { horizontal: 'center', vertical: 'middle' }
+    const cDiscVal = wsInv.getCell(`H${currRowInv}`)
+    cDiscVal.value = -discountAmt
+    cDiscVal.font = fDataBold
+    cDiscVal.alignment = { horizontal: 'right', vertical: 'middle' }
+    cDiscVal.numFmt = '0.00'
+    applyRegionBorders(wsInv, currRowInv, 1, currRowInv, 8, thinBorder)
+    wsInv.getRow(currRowInv).height = 20
+    currRowInv++
+  }
 
   wsInv.mergeCells(`A${currRowInv}:B${currRowInv}`)
   const cTotLabel = wsInv.getCell(`A${currRowInv}`)
@@ -1276,7 +1770,9 @@ export async function generateCIPLLogisticWorkbook(data: SourcingWorksheetData):
   cCur.alignment = { horizontal: 'center', vertical: 'middle' }
 
   const cTotVal = wsInv.getCell(`H${currRowInv}`)
-  cTotVal.value = { formula: `SUM(H${firstInvR}:H${lastInvR})` }
+  cTotVal.value = subTotRowNum && discRowNum
+    ? { formula: `H${subTotRowNum}+H${discRowNum}` }
+    : { formula: `SUM(H${firstInvR}:H${lastInvR})` }
   cTotVal.font = fDataBold
   cTotVal.alignment = { horizontal: 'right', vertical: 'middle' }
   cTotVal.numFmt = '0.00'
@@ -1289,7 +1785,7 @@ export async function generateCIPLLogisticWorkbook(data: SourcingWorksheetData):
   currRowInv++
   wsInv.mergeCells(`A${currRowInv}:H${currRowInv}`)
   const cWords = wsInv.getCell(`A${currRowInv}`)
-  cWords.value = `IN WORDS : ${currency}. ${numToWords(grandTotalAmt)} ONLY`
+  cWords.value = `IN WORDS : ${currency}. ${numToWords(netTotalAmt)} ONLY`
   cWords.font = fDataBold
   cWords.alignment = { horizontal: 'left', vertical: 'middle', indent: 1 }
   applyRegionBorders(wsInv, currRowInv, 1, currRowInv, 8, thinBorder)
@@ -1611,95 +2107,160 @@ export async function generateCIPLLogisticExcel(data: SourcingWorksheetData): Pr
   await downloadWorkbook(wb, filename)
 }
 
-// 4. Supplier Purchase Orders (PO) Package (PDFs bundled into ZIP)
-export async function generateSupplierPOZip(data: SourcingWorksheetData): Promise<void> {
-  const zip = new JSZip()
-  const suppliersMap = new Map<string, SourcingLineItem[]>()
+const toWinAnsiSafe = (val: unknown): string =>
+  String(val ?? '')
+    .replace(/[^\x20-\x7E]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
 
-  data.items.forEach(item => {
-    const supp = item.supplier_name?.trim() || item.make?.trim() || 'General Mill Supplier'
-    if (!suppliersMap.has(supp)) {
-      suppliersMap.set(supp, [])
-    }
-    suppliersMap.get(supp)!.push(item)
-  })
+export interface SupplierPOPdfOptions {
+  supplierName: string
+  supplierPONumber: string
+  msgRef?: string
+  customerPONumber?: string
+  currency?: 'AED' | 'USD'
+  poDate?: string
+  deliveryDate?: string
+  paymentTerms?: string
+  deliveryLocation?: string
+  notes?: string
+}
 
-  for (const [suppName, items] of suppliersMap.entries()) {
-    const pdfDoc = await PDFDocument.create()
-    const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold)
-    const fontRegular = await pdfDoc.embedFont(StandardFonts.Helvetica)
-    const fontMono = await pdfDoc.embedFont(StandardFonts.Courier)
+/** Builds official Purchase Order PDF bytes for a single supplier PO. */
+export async function buildSupplierPOPdfBytes(
+  items: SourcingLineItem[],
+  opts: SupplierPOPdfOptions
+): Promise<Uint8Array> {
+  const pdfDoc = await PDFDocument.create()
+  const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold)
+  const fontRegular = await pdfDoc.embedFont(StandardFonts.Helvetica)
+  const fontMono = await pdfDoc.embedFont(StandardFonts.Courier)
 
+  const currency = opts.currency || 'AED'
+  const suppName = toWinAnsiSafe(opts.supplierName || 'General Supplier')
+  const suppPO = toWinAnsiSafe(opts.supplierPONumber || opts.msgRef || 'PO-SUPP-01')
+  const poDate = toWinAnsiSafe(opts.poDate || new Date().toISOString().substring(0, 10))
+  const deliveryDate = toWinAnsiSafe(opts.deliveryDate || '-')
+  const paymentTerms = toWinAnsiSafe(opts.paymentTerms || 'As Agreed')
+  const deliveryLoc = toWinAnsiSafe(opts.deliveryLocation || 'MSG Oilfield Stores, Dubai')
+  const notes = toWinAnsiSafe(opts.notes || 'All mill test certificates (EN 10204 3.1) must accompany physical goods.')
+
+  const rowsPerPage = 16
+  const totalPages = Math.max(1, Math.ceil(items.length / rowsPerPage))
+  let grandTotal = 0
+
+  for (let pageIdx = 0; pageIdx < totalPages; pageIdx++) {
     const page = pdfDoc.addPage([842, 595]) // Landscape A4
     const { width, height } = page.getSize()
 
     // Header Banner
     page.drawRectangle({
       x: 0,
-      y: height - 85,
-      width: width,
-      height: 85,
+      y: height - 80,
+      width,
+      height: 80,
       color: rgb(0.06, 0.15, 0.28),
     })
 
     page.drawText('MSG OILFIELD EQUIPMENT TRADING LLC', {
       x: 35,
-      y: height - 40,
-      size: 16,
+      y: height - 36,
+      size: 15,
       font: fontBold,
       color: rgb(1, 1, 1),
     })
 
-    page.drawText('OFFICIAL SUPPLIER PURCHASE ORDER & SOURCING REQUISITION', {
+    page.drawText('OFFICIAL SUPPLIER PURCHASE ORDER', {
       x: 35,
-      y: height - 60,
+      y: height - 56,
       size: 10,
       font: fontBold,
       color: rgb(0.95, 0.6, 0.2),
     })
 
-    page.drawText(`SUPPLIER: ${suppName.toUpperCase()}`, {
+    page.drawText(`PO #: ${suppPO}`, {
+      x: 560,
+      y: height - 36,
+      size: 13,
+      font: fontBold,
+      color: rgb(1, 1, 1),
+    })
+
+    page.drawText(`Page ${pageIdx + 1} of ${totalPages}`, {
+      x: 560,
+      y: height - 56,
+      size: 9,
+      font: fontRegular,
+      color: rgb(0.85, 0.9, 0.95),
+    })
+
+    // Metadata grid
+    page.drawText(`SUPPLIER: ${suppName.toUpperCase().slice(0, 52)}`, {
       x: 35,
-      y: height - 110,
-      size: 12,
+      y: height - 102,
+      size: 11,
       font: fontBold,
       color: rgb(0.1, 0.1, 0.1),
     })
 
-    page.drawText(`MSG Reference PO : ${data.msg_ref || 'PO-SUPP-01'}`, {
+    page.drawText(`MSG Ref : ${toWinAnsiSafe(opts.msgRef || '-')}`, {
       x: 35,
-      y: height - 128,
-      size: 9.5,
-      font: fontRegular,
-      color: rgb(0.3, 0.3, 0.3),
-    })
-
-    page.drawText(`Customer PO Ref : ${data.po_number || '-'}`, {
-      x: 35,
-      y: height - 144,
+      y: height - 118,
       size: 9,
       font: fontRegular,
       color: rgb(0.3, 0.3, 0.3),
     })
 
-    page.drawText(`Date of Issue : ${new Date().toISOString().substring(0, 10)}`, {
-      x: 520,
-      y: height - 110,
-      size: 9.5,
+    page.drawText(`Customer PO Ref : ${toWinAnsiSafe(opts.customerPONumber || '-')}`, {
+      x: 35,
+      y: height - 133,
+      size: 9,
       font: fontRegular,
       color: rgb(0.3, 0.3, 0.3),
     })
 
+    page.drawText(`Deliver To : ${deliveryLoc.slice(0, 60)}`, {
+      x: 35,
+      y: height - 148,
+      size: 8.5,
+      font: fontRegular,
+      color: rgb(0.3, 0.3, 0.3),
+    })
+
+    page.drawText(`PO Issue Date : ${poDate}`, {
+      x: 520,
+      y: height - 102,
+      size: 9,
+      font: fontRegular,
+      color: rgb(0.2, 0.2, 0.2),
+    })
+
+    page.drawText(`Delivery Date : ${deliveryDate}`, {
+      x: 520,
+      y: height - 118,
+      size: 9,
+      font: fontRegular,
+      color: rgb(0.2, 0.2, 0.2),
+    })
+
+    page.drawText(`Payment Terms : ${paymentTerms.slice(0, 32)}`, {
+      x: 520,
+      y: height - 133,
+      size: 9,
+      font: fontRegular,
+      color: rgb(0.2, 0.2, 0.2),
+    })
+
     page.drawText('Required Quality : EN 10204 3.1 Certified', {
       x: 520,
-      y: height - 128,
-      size: 9.5,
+      y: height - 148,
+      size: 9,
       font: fontBold,
       color: rgb(0.1, 0.5, 0.2),
     })
 
     // Table Header
-    const tableTop = height - 170
+    const tableTop = height - 168
     page.drawRectangle({
       x: 35,
       y: tableTop - 20,
@@ -1708,45 +2269,124 @@ export async function generateSupplierPOZip(data: SourcingWorksheetData): Promis
       color: rgb(0.1, 0.2, 0.4),
     })
 
-    page.drawText('SL', { x: 45, y: tableTop - 14, size: 8, font: fontBold, color: rgb(1, 1, 1) })
-    page.drawText('Item Description & Specification', { x: 80, y: tableTop - 14, size: 8, font: fontBold, color: rgb(1, 1, 1) })
-    page.drawText('Qty', { x: 500, y: tableTop - 14, size: 8, font: fontBold, color: rgb(1, 1, 1) })
-    page.drawText('UOM', { x: 550, y: tableTop - 14, size: 8, font: fontBold, color: rgb(1, 1, 1) })
-    page.drawText('Heat Number', { x: 610, y: tableTop - 14, size: 8, font: fontBold, color: rgb(1, 1, 1) })
-    page.drawText('Remarks / Machining', { x: 710, y: tableTop - 14, size: 8, font: fontBold, color: rgb(1, 1, 1) })
+    page.drawText('SL', { x: 42, y: tableTop - 14, size: 8, font: fontBold, color: rgb(1, 1, 1) })
+    page.drawText('L-Code', { x: 68, y: tableTop - 14, size: 8, font: fontBold, color: rgb(1, 1, 1) })
+    page.drawText('Item Description & Specification', { x: 122, y: tableTop - 14, size: 8, font: fontBold, color: rgb(1, 1, 1) })
+    page.drawText('Qty', { x: 468, y: tableTop - 14, size: 8, font: fontBold, color: rgb(1, 1, 1) })
+    page.drawText('UOM', { x: 508, y: tableTop - 14, size: 8, font: fontBold, color: rgb(1, 1, 1) })
+    page.drawText(`Unit (${currency})`, { x: 548, y: tableTop - 14, size: 8, font: fontBold, color: rgb(1, 1, 1) })
+    page.drawText(`Total (${currency})`, { x: 618, y: tableTop - 14, size: 8, font: fontBold, color: rgb(1, 1, 1) })
+    page.drawText('Heat / Remarks', { x: 695, y: tableTop - 14, size: 8, font: fontBold, color: rgb(1, 1, 1) })
 
-    items.forEach((it, idx) => {
-      const rowY = tableTop - 40 - idx * 22
-      if (rowY > 60) {
-        page.drawRectangle({
-          x: 35,
-          y: rowY - 4,
-          width: width - 70,
-          height: 20,
-          color: idx % 2 === 0 ? rgb(0.97, 0.98, 1) : rgb(1, 1, 1),
-        })
+    const slice = items.slice(pageIdx * rowsPerPage, (pageIdx + 1) * rowsPerPage)
+    slice.forEach((it, idx) => {
+      const globalIdx = pageIdx * rowsPerPage + idx
+      const rowY = tableTop - 40 - idx * 21
+      const qtyNum = extractQtyNumber(it.qty)
+      const unitP = Number(it.supplier_unit_price ?? it.unit_price ?? 0)
+      const lineTot = Math.round(qtyNum * unitP * 100) / 100
+      grandTotal = Math.round((grandTotal + lineTot) * 100) / 100
 
-        page.drawText(String(it.sl_no || idx + 1), { x: 45, y: rowY + 2, size: 8, font: fontRegular, color: rgb(0.2, 0.2, 0.2) })
-        page.drawText(it.description.slice(0, 75), { x: 80, y: rowY + 2, size: 7.5, font: fontMono, color: rgb(0.1, 0.1, 0.1) })
-        page.drawText(String(it.qty), { x: 500, y: rowY + 2, size: 8, font: fontBold, color: rgb(0.1, 0.1, 0.1) })
-        page.drawText(it.uom || 'PCS', { x: 550, y: rowY + 2, size: 8, font: fontRegular, color: rgb(0.3, 0.3, 0.3) })
-        page.drawText(it.heat_number || 'REQUIRED', { x: 610, y: rowY + 2, size: 8, font: fontBold, color: it.heat_number ? rgb(0.7, 0.2, 0.1) : rgb(0.5, 0.5, 0.5) })
-        page.drawText((it.remarks || '-').slice(0, 20), { x: 710, y: rowY + 2, size: 7.5, font: fontRegular, color: rgb(0.3, 0.3, 0.3) })
-      }
+      page.drawRectangle({
+        x: 35,
+        y: rowY - 4,
+        width: width - 70,
+        height: 19,
+        color: idx % 2 === 0 ? rgb(0.97, 0.98, 1) : rgb(1, 1, 1),
+      })
+
+      page.drawText(String(globalIdx + 1), { x: 42, y: rowY + 2, size: 8, font: fontRegular, color: rgb(0.2, 0.2, 0.2) })
+      page.drawText(toWinAnsiSafe(it.l_code || '-').slice(0, 10), { x: 68, y: rowY + 2, size: 7.5, font: fontMono, color: rgb(0.15, 0.2, 0.5) })
+      page.drawText(toWinAnsiSafe(it.description).slice(0, 56), { x: 122, y: rowY + 2, size: 7.5, font: fontMono, color: rgb(0.1, 0.1, 0.1) })
+      page.drawText(String(qtyNum), { x: 468, y: rowY + 2, size: 8, font: fontBold, color: rgb(0.1, 0.1, 0.1) })
+      page.drawText(toWinAnsiSafe(it.uom || 'PCS').slice(0, 6), { x: 508, y: rowY + 2, size: 8, font: fontRegular, color: rgb(0.3, 0.3, 0.3) })
+      page.drawText(unitP.toFixed(2), { x: 548, y: rowY + 2, size: 8, font: fontMono, color: rgb(0.2, 0.2, 0.2) })
+      page.drawText(lineTot.toFixed(2), { x: 618, y: rowY + 2, size: 8, font: fontBold, color: rgb(0.1, 0.1, 0.1) })
+      const heatOrRem = it.heat_number ? `HT:${it.heat_number}` : (it.remarks || '-')
+      page.drawText(toWinAnsiSafe(heatOrRem).slice(0, 18), { x: 695, y: rowY + 2, size: 7.5, font: fontRegular, color: rgb(0.3, 0.3, 0.3) })
     })
 
-    // Footer Sign-off
-    page.drawText('All mill test certificates (EN 10204 3.1) must accompany physical goods upon delivery to Dubai Industrial City warehouse.', {
+    if (pageIdx === totalPages - 1) {
+      const totalBarY = Math.max(66, tableTop - 48 - slice.length * 21)
+      page.drawRectangle({
+        x: 510,
+        y: totalBarY - 6,
+        width: width - 545,
+        height: 22,
+        color: rgb(0.94, 0.96, 0.99),
+      })
+      page.drawText(`TOTAL PO VALUE: ${currency} ${grandTotal.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`, {
+        x: 520,
+        y: totalBarY,
+        size: 9.5,
+        font: fontBold,
+        color: rgb(0.06, 0.15, 0.28),
+      })
+    }
+
+    page.drawText(notes.slice(0, 115), {
       x: 35,
-      y: 40,
+      y: 34,
       size: 8,
       font: fontRegular,
       color: rgb(0.4, 0.4, 0.4),
     })
+  }
 
-    const pdfBytes = await pdfDoc.save()
-    const safeSupplierName = suppName.replace(/[^A-Za-z0-9]/g, '_')
-    zip.file(`PO_${safeSupplierName}.pdf`, pdfBytes)
+  return pdfDoc.save()
+}
+
+/** Downloads a single supplier Purchase Order as a PDF file. */
+export async function downloadSingleSupplierPOPdf(
+  items: SourcingLineItem[],
+  opts: SupplierPOPdfOptions
+): Promise<void> {
+  const bytes = await buildSupplierPOPdfBytes(items, opts)
+  const safePO = (opts.supplierPONumber || 'PO').replace(/[^A-Za-z0-9_-]/g, '_')
+  const safeSupp = (opts.supplierName || 'Supplier').replace(/[^A-Za-z0-9_-]/g, '_')
+  const blob = new Blob([bytes as any], { type: 'application/pdf' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `PO_${safePO}_${safeSupp}.pdf`
+  document.body.appendChild(a)
+  a.click()
+  document.body.removeChild(a)
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+// 4. Supplier Purchase Orders (PO) Package (PDFs bundled into ZIP)
+export async function generateSupplierPOZip(data: SourcingWorksheetData): Promise<void> {
+  const zip = new JSZip()
+  const poGroupsMap = new Map<string, { supplierName: string; poNumber: string; items: SourcingLineItem[] }>()
+
+  data.items.forEach(item => {
+    const supp = item.supplier_name?.trim() || item.make?.trim() || 'General Mill Supplier'
+    const poNum = (item.supplier_po_number || '').trim() || data.msg_ref || 'PO-SUPP-01'
+    const key = `${poNum.toUpperCase()}:::${supp.toUpperCase()}`
+    if (!poGroupsMap.has(key)) {
+      poGroupsMap.set(key, { supplierName: supp, poNumber: poNum, items: [] })
+    }
+    poGroupsMap.get(key)!.items.push(item)
+  })
+
+  for (const grp of poGroupsMap.values()) {
+    const first = grp.items[0]
+    const pdfBytes = await buildSupplierPOPdfBytes(grp.items, {
+      supplierName: grp.supplierName,
+      supplierPONumber: grp.poNumber,
+      msgRef: data.msg_ref,
+      customerPONumber: data.po_number,
+      currency: first?.po_currency || (data.currency === 'USD' ? 'USD' : 'AED'),
+      poDate: first?.po_date,
+      deliveryDate: first?.po_delivery_date,
+      paymentTerms: first?.po_payment_terms,
+      deliveryLocation: first?.po_delivery_location,
+      notes: first?.po_notes,
+    })
+    const safePO = grp.poNumber.replace(/[^A-Za-z0-9_-]/g, '_')
+    const safeSupplierName = grp.supplierName.replace(/[^A-Za-z0-9]/g, '_')
+    zip.file(`PO_${safePO}_${safeSupplierName}.pdf`, pdfBytes)
   }
 
   const zipContent = await zip.generateAsync({ type: 'blob' })

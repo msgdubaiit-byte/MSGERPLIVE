@@ -61,6 +61,8 @@ import {
   extractQtyNumber,
   extractTotalQtyNumber,
   isItemAvailableInStock,
+  isLocalPurchaseProductCode,
+  resolveItemLCode,
 } from '../../services/sourcingEngine'
 import {
   generateStickersPdf,
@@ -149,6 +151,7 @@ export const TechnicalSourcingPortal: React.FC = () => {
   const [portOfLoading, setPortOfLoading] = useState('')
   const [portOfDischarge, setPortOfDischarge] = useState('')
   const [paymentTerms, setPaymentTerms] = useState('')
+  const [customerDiscount, setCustomerDiscount] = useState<number>(0)
   const [filterMachinedOnly, setFilterMachinedOnly] = useState(false)
 
   // Items State
@@ -373,6 +376,7 @@ export const TechnicalSourcingPortal: React.FC = () => {
     port_of_loading: portOfLoading,
     port_of_discharge: portOfDischarge,
     payment_terms: paymentTerms,
+    ...(customerDiscount > 0 ? { discount: customerDiscount } : {}),
     items,
     filter_machined_only: filterMachinedOnly,
   }
@@ -380,10 +384,11 @@ export const TechnicalSourcingPortal: React.FC = () => {
   const storedFiles = db.getStoredFiles()
   const dbMtcs = db.getMTCs()
   const masterStock = db.getMasterStockView()
+  const activeOrderForStock = uniqueOrders.find(o => o.id === selectedOrderId) || null
   const hasItemMtc = (it?: SourcingLineItem | null) =>
     hasAvailableMtcForItem(it, vaultManifest, storedFiles, dbMtcs)
   const isItemInStock = (it?: SourcingLineItem | null) =>
-    Boolean(it && isItemAvailableInStock(it, masterStock))
+    Boolean(it && isItemAvailableInStock(it, masterStock, activeOrderForStock?.allocations))
   const availableMtcCount = items.filter(it => hasItemMtc(it)).length
   const selectedMtcCount = items.filter(it => selectedItemIds.has(it.id) && hasItemMtc(it)).length
   const nonStockCount = items.filter(it => !isItemInStock(it)).length
@@ -399,6 +404,7 @@ export const TechnicalSourcingPortal: React.FC = () => {
       const parsed = await parseCustomerSOPDF(file)
       if (parsed.customerName) setClientName(parsed.customerName)
       if (parsed.poNumber) setPoNumber(parsed.poNumber)
+      setCustomerDiscount(parsed.discount || 0)
       setMsgRef(`MSG-${new Date().toISOString().substring(2, 4)}${new Date().getMonth() + 1}-2026`)
 
       const newItems: SourcingLineItem[] = parsed.items.map((it, idx) => {
@@ -413,10 +419,13 @@ export const TechnicalSourcingPortal: React.FC = () => {
         const isMachined = isMeaningfulItem({ description: desc })
 
         const pos = it.position || idx + 1
+        const isLCodeProd = isLocalPurchaseProductCode(it.itemCode)
+        const resolvedLCode = resolveItemLCode(it.itemCode, (it as any).lCode)
         return {
           id: `ITM-PDF-${pos}-${Date.now()}`,
           sl_no: pos,
           client_po_item_no: it.clientPoItemNo || `${pos}`,
+          item_code: it.itemCode || undefined,
           description: desc,
           qty: it.requiredQty || 1,
           uom: 'PCS',
@@ -435,6 +444,8 @@ export const TechnicalSourcingPortal: React.FC = () => {
           total_gross_weight_kg: lineGross,
           package_no: `PKG # ${Math.floor(idx / 3) + 1}`,
           is_machined: isMachined,
+          ...(resolvedLCode ? { l_code: resolvedLCode } : {}),
+          ...(isLCodeProd ? { is_local: true, purchase_type: 'local_purchase' as const } : {}),
         }
       })
 
@@ -447,8 +458,9 @@ export const TechnicalSourcingPortal: React.FC = () => {
         po_number: parsed.poNumber || `PO-${Date.now().toString().slice(-4)}`,
         so_number: generatedSoNum,
         required_delivery_date: new Date(Date.now() + 14 * 86400000).toISOString().substring(0, 10),
+        discount: parsed.discount,
         items: newItems.map(it => ({
-          item_code: (it as any).item_code || `ITEM-${it.sl_no}`,
+          item_code: it.item_code || `ITEM-${it.sl_no}`,
           item_description: it.description,
           heat_number: it.heat_number,
           required_qty: extractQtyNumber(it.qty),
@@ -463,6 +475,9 @@ export const TechnicalSourcingPortal: React.FC = () => {
           remarks: it.remarks,
           supplier_name: it.supplier_name,
           supplier_po_number: it.supplier_po_number,
+          l_code: it.l_code,
+          is_local: it.is_local,
+          purchase_type: it.purchase_type,
         })),
         po_document_name: file.name,
         userEmail: 'sales@msgoilfield.ae'
@@ -513,6 +528,7 @@ export const TechnicalSourcingPortal: React.FC = () => {
     setPortOfLoading((order as any).port_of_loading || '')
     setPortOfDischarge((order as any).port_of_discharge || '')
     setPaymentTerms((order as any).payment_terms || '')
+    setCustomerDiscount(Number((order as any).discount || 0))
 
     const newItems: SourcingLineItem[] = (order.items || []).map((it, idx) => {
       const desc = it.item_description || `Item ${it.item_code}`
@@ -531,6 +547,7 @@ export const TechnicalSourcingPortal: React.FC = () => {
         id: it.id || `ITM-ORD-${idx + 1}`,
         sl_no: (it as any).position || idx + 1,
         client_po_item_no: (it as any).client_po_item_no || `${idx + 1}`,
+        item_code: it.item_code || undefined,
         description: desc,
         qty: it.required_qty,
         uom: it.uom || 'PCS',
@@ -549,13 +566,19 @@ export const TechnicalSourcingPortal: React.FC = () => {
         total_gross_weight_kg: lineGross,
         package_no: (it as any).package_no || `PKG # ${Math.floor(idx / 3) + 1}`,
         is_machined: isMachined,
-        l_code: (it as any).l_code || '',
-        is_local: (it as any).is_local,
-        purchase_type: (it as any).purchase_type,
+        l_code: resolveItemLCode(it.item_code, (it as any).l_code),
+        is_local: (it as any).is_local ?? (isLocalPurchaseProductCode(it.item_code) ? true : undefined),
+        purchase_type: (it as any).purchase_type ?? (isLocalPurchaseProductCode(it.item_code) ? 'local_purchase' : undefined),
         supplier_unit_price: (it as any).supplier_unit_price,
         supplier_total_price: (it as any).supplier_total_price,
         po_ordered_qty: (it as any).po_ordered_qty,
         po_created: (it as any).po_created,
+        po_date: (it as any).po_date,
+        po_delivery_date: (it as any).po_delivery_date,
+        po_payment_terms: (it as any).po_payment_terms,
+        po_delivery_location: (it as any).po_delivery_location,
+        po_currency: (it as any).po_currency,
+        po_notes: (it as any).po_notes,
         is_rejected: (it as any).is_rejected,
         rejection_reason: (it as any).rejection_reason,
         rejected_at: (it as any).rejected_at,
@@ -579,10 +602,12 @@ export const TechnicalSourcingPortal: React.FC = () => {
         customer_name: clientName,
         po_number: poNumber,
         so_number: msgRef,
+        discount: customerDiscount,
         items: updatedList.map(it => ({
           id: it.id,
           position: it.sl_no,
           client_po_item_no: it.client_po_item_no,
+          item_code: it.item_code,
           item_description: it.description,
           heat_number: it.heat_number,
           certificate_number: it.certificate_number,
@@ -610,6 +635,12 @@ export const TechnicalSourcingPortal: React.FC = () => {
           supplier_total_price: it.supplier_total_price,
           po_ordered_qty: it.po_ordered_qty,
           po_created: it.po_created,
+          po_date: it.po_date,
+          po_delivery_date: it.po_delivery_date,
+          po_payment_terms: it.po_payment_terms,
+          po_delivery_location: it.po_delivery_location,
+          po_currency: it.po_currency,
+          po_notes: it.po_notes,
           is_rejected: it.is_rejected,
           rejection_reason: it.rejection_reason,
           rejected_at: it.rejected_at,
@@ -785,7 +816,7 @@ export const TechnicalSourcingPortal: React.FC = () => {
   const isRowStockApplicable = (it?: SourcingLineItem | null) => {
     if (!it) return false
     const supp = (it.supplier_name || '').trim().toUpperCase()
-    if (it.is_local || it.purchase_type === 'local_purchase' || supp === 'LOCAL') return false
+    if (it.is_local || it.purchase_type === 'local_purchase' || supp === 'LOCAL' || isLocalPurchaseProductCode(it.item_code)) return false
     const heat = (it.heat_number || '').trim().toUpperCase()
     const hasLotForHeat = Boolean(heat && masterStock.some(s => (s.heat_number || '').trim().toUpperCase() === heat))
     return supp === 'STOCK' || hasLotForHeat || isItemInStock(it)
@@ -819,6 +850,7 @@ export const TechnicalSourcingPortal: React.FC = () => {
           id: it.id,
           position: it.sl_no,
           client_po_item_no: it.client_po_item_no,
+          item_code: it.item_code,
           item_description: it.description,
           heat_number: it.heat_number,
           certificate_number: it.certificate_number,
@@ -846,6 +878,12 @@ export const TechnicalSourcingPortal: React.FC = () => {
           supplier_total_price: it.supplier_total_price,
           po_ordered_qty: it.po_ordered_qty,
           po_created: it.po_created,
+          po_date: it.po_date,
+          po_delivery_date: it.po_delivery_date,
+          po_payment_terms: it.po_payment_terms,
+          po_delivery_location: it.po_delivery_location,
+          po_currency: it.po_currency,
+          po_notes: it.po_notes,
           is_rejected: it.is_rejected,
           rejection_reason: it.rejection_reason,
           rejected_at: it.rejected_at,
@@ -1046,6 +1084,7 @@ export const TechnicalSourcingPortal: React.FC = () => {
           customer_name: clientName || activeSo.customer_name,
           po_number: poNumber || activeSo.po_number,
           so_number: msgRef || activeSo.so_number,
+          discount: customerDiscount,
           items: items.map(it => ({
             id: it.id,
             position: it.sl_no,
@@ -1085,6 +1124,7 @@ export const TechnicalSourcingPortal: React.FC = () => {
           po_number: poNumber.trim() || 'PO-NEW',
           so_number: newSoNum,
           required_delivery_date: new Date(Date.now() + 14 * 86400000).toISOString().substring(0, 10),
+          discount: customerDiscount > 0 ? customerDiscount : undefined,
           items: items.map(it => ({
             item_code: (it as any).item_code || `ITEM-${it.sl_no}`,
             item_description: it.description,
@@ -1138,6 +1178,7 @@ export const TechnicalSourcingPortal: React.FC = () => {
     if (draft.port_of_loading) setPortOfLoading(draft.port_of_loading)
     if (draft.port_of_discharge) setPortOfDischarge(draft.port_of_discharge)
     if (draft.payment_terms) setPaymentTerms(draft.payment_terms)
+    setCustomerDiscount(Number(draft.discount || 0))
     setItems(draft.items)
     setIsDraftsModalOpen(false)
     setStatusNotice(`Restored worksheet draft from ${new Date(draft.saved_at || '').toLocaleDateString()}!`)
@@ -1176,6 +1217,7 @@ export const TechnicalSourcingPortal: React.FC = () => {
 
   // Grand Totals
   const totalAmount = items.reduce((sum, i) => sum + i.total_price, 0)
+  const netTotalAmount = Math.max(0, Math.round((totalAmount - customerDiscount) * 100) / 100)
   const totalNetWt = items.reduce((sum, i) => sum + i.total_net_weight_kg, 0)
   const totalGrossWt = items.reduce((sum, i) => sum + i.total_gross_weight_kg, 0)
 
@@ -1388,6 +1430,19 @@ export const TechnicalSourcingPortal: React.FC = () => {
             value={paymentTerms}
             onChange={e => setPaymentTerms(e.target.value)}
             className="w-full border border-slate-300 rounded-lg px-3 py-1.5 text-xs text-slate-800"
+          />
+        </div>
+
+        <div>
+          <label className="block text-xs font-bold text-slate-600 uppercase mb-1">Customer Discount ({currency})</label>
+          <input
+            type="number"
+            min="0"
+            step="0.01"
+            placeholder="0.00"
+            value={customerDiscount || ''}
+            onChange={e => setCustomerDiscount(Math.max(0, parseFloat(e.target.value) || 0))}
+            className="w-full border border-slate-300 rounded-lg px-3 py-1.5 text-xs font-mono text-slate-800"
           />
         </div>
         </div>
@@ -1972,9 +2027,23 @@ export const TechnicalSourcingPortal: React.FC = () => {
                   </div>
 
                   <div className="flex items-center space-x-2 text-xs flex-wrap gap-y-2">
-                    <span className="text-slate-600 tabular-nums">
-                      Total: <strong className="text-slate-900">{currency} {totalAmount.toLocaleString()}</strong>
-                    </span>
+                    {customerDiscount > 0 ? (
+                      <>
+                        <span className="text-slate-600 tabular-nums">
+                          Subtotal: <strong className="text-slate-800">{currency} {totalAmount.toLocaleString()}</strong>
+                        </span>
+                        <span className="text-rose-600 font-semibold tabular-nums">
+                          Disc: -{currency} {customerDiscount.toLocaleString()}
+                        </span>
+                        <span className="text-slate-700 tabular-nums">
+                          Net Total: <strong className="text-slate-900">{currency} {netTotalAmount.toLocaleString()}</strong>
+                        </span>
+                      </>
+                    ) : (
+                      <span className="text-slate-600 tabular-nums">
+                        Total: <strong className="text-slate-900">{currency} {totalAmount.toLocaleString()}</strong>
+                      </span>
+                    )}
                     <span className="text-slate-300">|</span>
                     <span className="text-slate-600 tabular-nums">
                       Net Wt: <strong className="text-slate-900">{Math.round(totalNetWt * 100) / 100} kg</strong>
@@ -2339,6 +2408,7 @@ export const TechnicalSourcingPortal: React.FC = () => {
                                     <HeatNumberCombobox
                                       value={it.heat_number}
                                       description={it.description}
+                                      itemCode={it.item_code}
                                       extraLots={masterStock}
                                       onChange={(heat, meta) => {
                                         handleApplyHeatSelection(it.id, heat, meta)

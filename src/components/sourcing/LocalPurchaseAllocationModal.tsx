@@ -7,6 +7,9 @@ import {
   extractQtyNumber,
   isItemAvailableInStock,
   buildLCodeOptions,
+  resolveItemLCode,
+  generateNextPONumber,
+  getDefaultPOPrefix,
 } from '../../services/sourcingEngine'
 import { db } from '../../services/db'
 
@@ -22,6 +25,7 @@ interface ItemRowState {
   id: string
   sl_no: number
   client_po_item_no: string
+  item_code?: string
   description: string
   totalQty: number
   uom: string
@@ -76,22 +80,27 @@ export const LocalPurchaseAllocationModal: React.FC<LocalPurchaseAllocationModal
     setBulkPO(defaultPO || 'LP-PO-01')
 
     const masterStock = db.getMasterStockView()
+    const activeOrder = db.getOrders().find(
+      o => o.id === db.getActiveOrderId() || (data.msg_ref && o.so_number === data.msg_ref)
+    )
+    const activeAllocations = activeOrder?.allocations || []
     const initialStates: ItemRowState[] = data.items.map((it, idx) => {
       const qNum = extractQtyNumber(it.qty)
       const descLower = `${it.description || ''} ${it.remarks || ''}`.toLowerCase()
       const isMachined = keywords.some(k => descLower.includes(k)) || it.is_machined || (it.supplier_name && it.supplier_name.toUpperCase() !== 'STOCK' && it.supplier_name.toUpperCase() !== 'BENKAN THAILAND')
-      const inStock = isItemAvailableInStock(it, masterStock)
+      const inStock = isItemAvailableInStock(it, masterStock, activeAllocations)
 
       return {
         id: it.id,
         sl_no: it.sl_no || idx + 1,
         client_po_item_no: it.client_po_item_no || `${idx + 1}`,
+        item_code: it.item_code,
         description: it.description,
         totalQty: qNum,
         uom: it.uom || 'PCS',
         localQty: qNum,
         localSupplier: it.supplier_name && it.supplier_name.toUpperCase() !== 'STOCK' ? it.supplier_name : (defaultSupp || 'AL GHAITH OILFIELD SUPPLIES'),
-        l_code: it.l_code || '',
+        l_code: resolveItemLCode(it.item_code, it.l_code),
         inStock,
         isChecked: inStock ? false : Boolean(isMachined)
       }
@@ -171,6 +180,28 @@ export const LocalPurchaseAllocationModal: React.FC<LocalPurchaseAllocationModal
     return true
   }
 
+  const buildVendorPOMapForRows = (rows: ItemRowState[]): Map<string, string> => {
+    const existingPOs = new Set(
+      data.items
+        .filter(it => !it.is_rejected && (it.po_created || Boolean((it.supplier_po_number || '').trim())))
+        .map(it => (it.supplier_po_number || '').trim().toUpperCase())
+        .filter(Boolean)
+    )
+    const vendorToPO = new Map<string, string>()
+    let seed = bulkPO.trim() || getDefaultPOPrefix()
+    for (const r of rows) {
+      const supp = (r.localSupplier || bulkSupplier || 'LOCAL PURCHASE').trim()
+      const key = supp.toUpperCase()
+      if (!vendorToPO.has(key)) {
+        const nextPO = generateNextPONumber(seed, existingPOs)
+        existingPOs.add(nextPO.toUpperCase())
+        vendorToPO.set(key, nextPO)
+        seed = nextPO
+      }
+    }
+    return vendorToPO
+  }
+
   // Action 1: Download Separate Local Purchase Excel
   const handleDownloadSeparateExcel = async () => {
     const checkedRows = rowStates.filter(r => !r.inStock && r.isChecked && r.localQty > 0)
@@ -180,6 +211,7 @@ export const LocalPurchaseAllocationModal: React.FC<LocalPurchaseAllocationModal
     try {
       const selectedIds = new Set(checkedRows.map(r => r.id))
       const rowStateMap = new Map(checkedRows.map(r => [r.id, r]))
+      const vendorToPO = buildVendorPOMapForRows(checkedRows)
 
       const localItems: SourcingLineItem[] = data.items
         .filter(it => selectedIds.has(it.id))
@@ -187,14 +219,16 @@ export const LocalPurchaseAllocationModal: React.FC<LocalPurchaseAllocationModal
           const state = rowStateMap.get(it.id)!
           const unitRate = it.unit_price || 0
           const localTotal = state.localQty * unitRate
+          const suppName = (state.localSupplier || bulkSupplier || 'LOCAL PURCHASE').trim()
+          const suppPO = vendorToPO.get(suppName.toUpperCase()) || bulkPO || it.supplier_po_number || `LP-PO-${idx + 1}`
 
           return {
             ...it,
             sl_no: idx + 1,
             qty: state.localQty,
             total_price: localTotal,
-            supplier_name: state.localSupplier || bulkSupplier || 'LOCAL PURCHASE',
-            supplier_po_number: bulkPO || it.supplier_po_number || `LP-PO-${idx + 1}`,
+            supplier_name: suppName,
+            supplier_po_number: suppPO,
             l_code: state.l_code.trim(),
             is_local: true,
             purchase_type: 'local_purchase',
@@ -223,9 +257,12 @@ export const LocalPurchaseAllocationModal: React.FC<LocalPurchaseAllocationModal
     if (!validateCheckedRows(checkedRows)) return
 
     const rowStateMap = new Map(checkedRows.map(r => [r.id, r]))
+    const vendorToPO = buildVendorPOMapForRows(checkedRows)
     const newItems: SourcingLineItem[] = []
     let splitCount = 0
     let appliedCount = 0
+    let splitSeq = 0
+    const stampBase = Date.now()
 
     data.items.forEach(originalItem => {
       const state = rowStateMap.get(originalItem.id)
@@ -237,8 +274,8 @@ export const LocalPurchaseAllocationModal: React.FC<LocalPurchaseAllocationModal
 
       const totalQty = state.totalQty
       const localQty = state.localQty
-      const supplierName = state.localSupplier || bulkSupplier || 'LOCAL PURCHASE'
-      const supplierPO = bulkPO || originalItem.supplier_po_number || 'LP-PO'
+      const supplierName = (state.localSupplier || bulkSupplier || 'LOCAL PURCHASE').trim()
+      const supplierPO = vendorToPO.get(supplierName.toUpperCase()) || bulkPO || originalItem.supplier_po_number || 'LP-PO'
       const lCode = state.l_code.trim()
 
       // Case 1: Full Allocation (Local Qty == Total Qty)
@@ -260,6 +297,7 @@ export const LocalPurchaseAllocationModal: React.FC<LocalPurchaseAllocationModal
       else {
         const remainingQty = Math.round((totalQty - localQty) * 100) / 100
         const unitRate = originalItem.unit_price || 0
+        splitSeq += 1
 
         // Row 1: Remaining in Main Stock
         newItems.push({
@@ -272,7 +310,7 @@ export const LocalPurchaseAllocationModal: React.FC<LocalPurchaseAllocationModal
         // Row 2: Local Purchase Split Row
         newItems.push({
           ...originalItem,
-          id: `${originalItem.id}-LP-${Date.now()}`,
+          id: `${originalItem.id}-LP-${stampBase}-${splitSeq}`,
           client_po_item_no: originalItem.client_po_item_no,
           qty: `${localQty} OF ${totalQty}`,
           total_price: localQty * unitRate,
@@ -456,7 +494,7 @@ export const LocalPurchaseAllocationModal: React.FC<LocalPurchaseAllocationModal
                     <th className="p-2.5 text-center w-12 font-mono">#</th>
                     <th className="p-2.5 text-center w-20 font-mono">Client #</th>
                     <th className="p-2.5 min-w-[200px]">Item Description</th>
-                    <th className="p-2.5 w-36">L-Code *</th>
+                    <th className="p-2.5 min-w-[180px]">L-Code *</th>
                     <th className="p-2.5 text-center w-24">Total Qty</th>
                     <th className="p-2.5 text-center w-36">Local Qty (PCS)</th>
                     <th className="p-2.5 text-center w-36">Remaining Balance</th>
@@ -472,7 +510,8 @@ export const LocalPurchaseAllocationModal: React.FC<LocalPurchaseAllocationModal
                     const lCodeOptions = buildLCodeOptions(
                       db.getLocalPurchases(),
                       db.getLots(),
-                      `L-${(row.client_po_item_no || String(row.sl_no)).replace(/[^A-Za-z0-9]/g, '')}`
+                      `L-${(row.client_po_item_no || String(row.sl_no)).replace(/[^A-Za-z0-9]/g, '')}`,
+                      row.item_code
                     )
                     const isMissingLCode = !row.inStock && row.isChecked && !row.l_code.trim()
 
@@ -503,30 +542,40 @@ export const LocalPurchaseAllocationModal: React.FC<LocalPurchaseAllocationModal
                             </span>
                           )}
                         </td>
-                        <td className="p-2">
+                        <td className="p-2 min-w-[180px]">
                           {row.inStock ? (
-                            <span className="text-[10px] font-medium text-slate-400">Stock Item</span>
-                          ) : (
-                            <select
+                            <input
+                              type="text"
                               aria-label={`Modal L-Code for item ${row.client_po_item_no || row.sl_no}`}
-                              value={row.l_code}
-                              disabled={!row.isChecked}
-                              onChange={e => handleUpdateRowLCode(row.id, e.target.value)}
-                              className={`w-full text-xs border rounded px-2 py-1 font-mono font-semibold bg-white disabled:bg-slate-100 disabled:text-slate-400 ${isMissingLCode
-                                ? 'border-rose-400 text-rose-900 bg-rose-50/50'
-                                : 'border-slate-300 text-slate-900'
-                                }`}
-                            >
-                              <option value="">-- Select L-Code --</option>
-                              {lCodeOptions.map(opt => (
-                                <option key={opt.code} value={opt.code}>
-                                  {opt.label}
-                                </option>
-                              ))}
-                              {row.l_code && !lCodeOptions.some(o => o.code === row.l_code) && (
-                                <option value={row.l_code}>{row.l_code}</option>
-                              )}
-                            </select>
+                              value=""
+                              placeholder="Stock Item (Disabled)"
+                              disabled
+                              title="In-stock item — L-Code disabled"
+                              className="w-full min-w-[165px] text-xs border-0 border-b border-slate-200 px-1 py-1 font-mono bg-transparent text-slate-400 cursor-not-allowed"
+                            />
+                          ) : (
+                            <>
+                              <input
+                                type="text"
+                                list={`modal-lcode-list-${row.id}`}
+                                aria-label={`Modal L-Code for item ${row.client_po_item_no || row.sl_no}`}
+                                value={row.l_code}
+                                disabled={!row.isChecked}
+                                placeholder="Enter L-Code"
+                                onChange={e => handleUpdateRowLCode(row.id, e.target.value)}
+                                className={`w-full min-w-[165px] text-xs border-0 border-b px-1 py-1 font-mono font-semibold bg-transparent focus:outline-none focus:bg-white focus:border-blue-500 disabled:text-slate-400 ${isMissingLCode
+                                  ? 'border-rose-400 text-rose-900 bg-rose-50/40 rounded'
+                                  : 'border-slate-300 text-slate-900'
+                                  }`}
+                              />
+                              <datalist id={`modal-lcode-list-${row.id}`}>
+                                {lCodeOptions.map(opt => (
+                                  <option key={opt.code} value={opt.code}>
+                                    {opt.label}
+                                  </option>
+                                ))}
+                              </datalist>
+                            </>
                           )}
                         </td>
                         <td className="p-2 text-center font-mono font-bold text-slate-700">

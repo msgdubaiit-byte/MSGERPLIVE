@@ -317,6 +317,7 @@ export const CentralizedSoloHub: React.FC<CentralizedSoloHubProps> = ({
           po_number: parsed.poNumber || `PO-${Date.now().toString().slice(-6)}`,
           so_number: parsed.soNumber || `SO-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`,
           required_delivery_date: parsed.deliveryDate || new Date(Date.now() + 14 * 86400000).toISOString().substring(0, 10),
+          discount: parsed.discount,
           items: parsed.items.map((it, idx) => ({
             item_code: it.itemCode || `ITEM-${idx + 1}`,
             item_description: it.itemDescription,
@@ -330,7 +331,10 @@ export const CentralizedSoloHub: React.FC<CentralizedSoloHubProps> = ({
             country_of_origin: (it as any).countryOfOrigin,
             unit_price: (it as any).rate || (it as any).unitPrice,
             uom: (it as any).uom || 'PCS',
-            supplier_name: (it as any).supplierName
+            supplier_name: (it as any).supplierName,
+            l_code: (it as any).lCode,
+            purchase_type: (it as any).purchaseType,
+            is_local: (it as any).purchaseType === 'local_purchase',
           })),
           po_document_name: file.name,
           po_document_url: parsed.pdfBlobUrl,

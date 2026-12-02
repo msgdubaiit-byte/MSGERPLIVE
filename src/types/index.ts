@@ -134,6 +134,16 @@ export interface SalesOrderItem {
   purchase_type?: PurchaseType
   is_local?: boolean
   l_code?: string
+  supplier_unit_price?: number
+  supplier_total_price?: number
+  po_ordered_qty?: number
+  po_created?: boolean
+  po_date?: string
+  po_delivery_date?: string
+  po_payment_terms?: string
+  po_delivery_location?: string
+  po_currency?: 'AED' | 'USD'
+  po_notes?: string
 }
 
 export interface StockAllocation {
@@ -159,6 +169,7 @@ export interface SalesOrder {
   po_number: string
   msg_ref?: string
   bapco_transmittal?: string
+  discount?: number
   customer_id: string
   customer_name: string
   order_date: string
