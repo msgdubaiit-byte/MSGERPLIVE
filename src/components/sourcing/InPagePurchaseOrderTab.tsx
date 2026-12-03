@@ -27,6 +27,7 @@ import {
   ChevronDown,
   ChevronRight,
   ClipboardList,
+  Split,
 } from 'lucide-react'
 import { PDFDocument } from 'pdf-lib'
 import {
@@ -38,6 +39,9 @@ import {
   downloadSingleSupplierPOPdf,
   extractQtyNumber,
   extractTotalQtyNumber,
+  formatQtyValue,
+  computeClientItemGroupTotal,
+  normalizeSplitQtyLabels,
   isItemAvailableInStock,
   isLocalPurchaseItem,
   getRemainingPurchaseQty,
@@ -84,6 +88,7 @@ interface POItemRow {
   item_code?: string
   description: string
   totalQty: number
+  groupTotalQty: number
   uom: string
   poQty: number
   unitPrice: number
@@ -242,6 +247,7 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
       const initialVendor = draft?.vendorName !== undefined
         ? draft.vendorName
         : (itemSupp && itemSupp.toUpperCase() !== 'STOCK' ? itemSupp : '')
+      const groupTotalQty = computeClientItemGroupTotal(worksheetData.items, it)
 
       rows.push({
         id: it.id,
@@ -250,8 +256,9 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
         item_code: it.item_code,
         description: it.description,
         totalQty: qNum,
+        groupTotalQty,
         uom: it.uom || 'PCS',
-        poQty: draft?.poQty !== undefined ? Math.min(pendingQty, Math.max(1, draft.poQty)) : pendingQty,
+        poQty: draft?.poQty !== undefined ? Math.min(pendingQty, Math.max(0, draft.poQty)) : pendingQty,
         unitPrice: draft?.unitPrice !== undefined ? draft.unitPrice : baseUnitPrice,
         make: draft?.make !== undefined ? draft.make : (it.make || ''),
         countryOfOrigin: draft?.countryOfOrigin !== undefined ? draft.countryOfOrigin : (it.country_of_origin || ''),
@@ -428,6 +435,84 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
     setPoItems(prev => prev.map(r => r.id === id ? { ...r, [field]: val } : r))
   }
 
+  // Split a pending row into current partial PO qty and auto-calculated balance qty ("X OF Y" + "(Y-X) OF Y")
+  const handleSplitPendingRow = (rowId: string) => {
+    const rowState = poItems.find(r => r.id === rowId)
+    const orig = worksheetData.items.find(it => it.id === rowId)
+    if (!rowState || !orig) return
+
+    const pendingQty = rowState.totalQty
+    const splitQtyVal = Math.round(Number(rowState.poQty || 0) * 100) / 100
+    if (splitQtyVal <= 0 || splitQtyVal >= pendingQty) {
+      alert(`Enter a partial PO Qty between 1 and ${pendingQty - 1} to split the balance.`)
+      return
+    }
+
+    const balanceQty = Math.round((pendingQty - splitQtyVal) * 100) / 100
+    const totQty = computeClientItemGroupTotal(worksheetData.items, orig)
+    const totFmt = formatQtyValue(totQty)
+    const firstFmt = formatQtyValue(splitQtyVal)
+    const balFmt = formatQtyValue(balanceQty)
+    const groupId = orig.group_id || `grp-${orig.client_po_item_no || orig.sl_no}`
+    const unitRate = Number(rowState.unitPrice || orig.unit_price || 0)
+    const unitWt = orig.unit_weight_kg || 0
+    const childId = `${orig.id}-BAL-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+
+    const nextItems: SourcingLineItem[] = []
+    worksheetData.items.forEach(item => {
+      if (item.id !== orig.id) {
+        nextItems.push(item)
+        return
+      }
+      nextItems.push({
+        ...item,
+        qty: `${firstFmt} OF ${totFmt}`,
+        split_qty: `${firstFmt} OF ${totFmt}`,
+        total_qty: totQty,
+        group_id: groupId,
+        total_price: Math.round(splitQtyVal * unitRate * 100) / 100,
+        total_net_weight_kg: Math.round(splitQtyVal * unitWt * 100) / 100,
+        total_gross_weight_kg: Math.round(splitQtyVal * unitWt * 1.15 * 100) / 100,
+        supplier_name: rowState.vendorName || item.supplier_name,
+        l_code: rowState.l_code.trim() || item.l_code,
+        unit_price: unitRate > 0 ? unitRate : item.unit_price,
+      })
+      nextItems.push({
+        ...item,
+        id: childId,
+        sl_no: item.sl_no,
+        client_po_item_no: item.client_po_item_no,
+        qty: `${balFmt} OF ${totFmt}`,
+        split_qty: `${balFmt} OF ${totFmt}`,
+        total_qty: totQty,
+        group_id: groupId,
+        total_price: Math.round(balanceQty * (item.unit_price || 0) * 100) / 100,
+        total_net_weight_kg: Math.round(balanceQty * unitWt * 100) / 100,
+        total_gross_weight_kg: Math.round(balanceQty * unitWt * 1.15 * 100) / 100,
+        supplier_name: '',
+        supplier_po_number: '',
+        po_ordered_qty: 0,
+        po_created: false,
+        l_code: rowState.l_code.trim() || item.l_code,
+        is_local: true,
+        purchase_type: 'local_purchase',
+      })
+    })
+
+    const draft = pendingDraftsRef.current.get(rowId)
+    if (draft) {
+      const { poQty: _droppedQty, ...restDraft } = draft
+      pendingDraftsRef.current.set(rowId, restDraft)
+    }
+    if (stickyCheckedIdsRef.current?.has(rowId)) {
+      stickyCheckedIdsRef.current.add(childId)
+    }
+
+    const normalized = normalizeSplitQtyLabels(nextItems).map((it, idx) => ({ ...it, sl_no: idx + 1 }))
+    onApply(normalized, true)
+    showToast(`Split Item #${rowState.client_po_item_no || rowState.sl_no} into "${firstFmt} OF ${totFmt}" and Balance "${balFmt} OF ${totFmt}".`)
+  }
+
   // Assign the top-level Supplier Name to all currently selected rows
   const handleAssignVendorToSelected = (targetVendor?: string) => {
     const clean = (targetVendor ?? supplierName).trim()
@@ -512,7 +597,7 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
       const activeSupp = grp.supplierName
       const activePO = grp.poNumber.trim()
       const pendingQty = rowState.totalQty
-      const poQty = Math.min(pendingQty, Math.max(1, rowState.poQty))
+      const poQty = Math.min(pendingQty, Math.max(1, rowState.poQty || pendingQty))
       const suppUnitPrice = Number(rowState.unitPrice || 0)
       const linePurchaseTotal = Math.round(poQty * suppUnitPrice * 100) / 100
       const make = rowState.make
@@ -521,7 +606,8 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
       const heatNum = rowState.heat_number
       const certRef = rowState.certificate_number
       const lCode = rowState.l_code.trim()
-      const origTotalOrderQty = extractTotalQtyNumber(orig.qty) || pendingQty
+      const origTotalOrderQty = computeClientItemGroupTotal(worksheetData.items, orig) || extractTotalQtyNumber(orig.qty) || pendingQty
+      const totFmt = formatQtyValue(origTotalOrderQty)
 
       orderedRowIds.add(orig.id)
 
@@ -536,11 +622,12 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
 
       if (poQty >= pendingQty) {
         const isPartialCompletion = origTotalOrderQty > pendingQty
-        const qtyDisplay = isPartialCompletion ? `${pendingQty} OF ${origTotalOrderQty}` : pendingQty
+        const pendingFmt = formatQtyValue(pendingQty)
+        const qtyDisplay = isPartialCompletion ? `${pendingFmt} OF ${totFmt}` : pendingQty
         newItems.push({
           ...orig,
           qty: qtyDisplay,
-          ...(isPartialCompletion ? { split_qty: `${pendingQty} OF ${origTotalOrderQty}`, total_qty: origTotalOrderQty } : {}),
+          ...(isPartialCompletion ? { split_qty: `${pendingFmt} OF ${totFmt}`, total_qty: origTotalOrderQty } : {}),
           unit_price: suppUnitPrice > 0 ? suppUnitPrice : orig.unit_price,
           total_price: suppUnitPrice > 0 ? linePurchaseTotal : orig.total_price,
           supplier_unit_price: suppUnitPrice,
@@ -563,23 +650,27 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
         appliedCount++
       } else {
         const remainingQty = Math.round((pendingQty - poQty) * 100) / 100
+        const remFmt = formatQtyValue(remainingQty)
+        const poFmt = formatQtyValue(poQty)
         const origUnitP = orig.unit_price || 0
         partialSplitRowIds.add(orig.id)
 
-        // Remaining pending non-stock / L-Code balance for subsequent PO creation
+        // Remaining pending non-stock / L-Code balance for subsequent PO creation (cleared vendor so next supplier can be chosen)
         newItems.push({
           ...orig,
-          qty: `${remainingQty} OF ${origTotalOrderQty}`,
-          split_qty: `${remainingQty} OF ${origTotalOrderQty}`,
+          qty: `${remFmt} OF ${totFmt}`,
+          split_qty: `${remFmt} OF ${totFmt}`,
           total_qty: origTotalOrderQty,
+          group_id: orig.group_id || `grp-${orig.client_po_item_no || orig.sl_no}`,
           total_price: remainingQty * origUnitP,
+          supplier_name: '',
           supplier_po_number: '',
           po_ordered_qty: 0,
           po_created: false,
           l_code: lCode,
           is_local: true,
           purchase_type: 'local_purchase',
-          remarks: orig.remarks ? `${orig.remarks}; Pending PO Qty: ${remainingQty}` : `Pending PO Qty: ${remainingQty}`,
+          remarks: orig.remarks ? `${orig.remarks}; Balance Qty: ${remFmt} OF ${totFmt}` : `Balance Qty: ${remFmt} OF ${totFmt}`,
         })
 
         // Created Purchase Order slice (excluded from subsequent PO list)
@@ -588,9 +679,10 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
           ...orig,
           id: `${orig.id}-PO-${stampBase}-${splitSeq}`,
           client_po_item_no: orig.client_po_item_no,
-          qty: `${poQty} OF ${origTotalOrderQty}`,
-          split_qty: `${poQty} OF ${origTotalOrderQty}`,
+          qty: `${poFmt} OF ${totFmt}`,
+          split_qty: `${poFmt} OF ${totFmt}`,
           total_qty: origTotalOrderQty,
+          group_id: orig.group_id || `grp-${orig.client_po_item_no || orig.sl_no}`,
           unit_price: suppUnitPrice > 0 ? suppUnitPrice : origUnitP,
           total_price: suppUnitPrice > 0 ? linePurchaseTotal : poQty * origUnitP,
           supplier_unit_price: suppUnitPrice,
@@ -616,7 +708,7 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
       }
     })
 
-    // Prune finalized full items from sticky selection & pending drafts while keeping remaining pending edits intact
+    // Prune finalized full items from sticky selection & pending drafts while resetting balance qty/vendor cleanly
     if (stickyCheckedIdsRef.current) {
       orderedRowIds.forEach(id => stickyCheckedIdsRef.current?.delete(id))
     }
@@ -624,7 +716,7 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
       if (partialSplitRowIds.has(id)) {
         const existingDraft = pendingDraftsRef.current.get(id)
         if (existingDraft) {
-          const { poQty: _dropped, ...rest } = existingDraft
+          const { poQty: _droppedQty, vendorName: _droppedVendor, ...rest } = existingDraft
           pendingDraftsRef.current.set(id, rest)
         }
       } else {
@@ -639,7 +731,7 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
       return next
     })
 
-    const renumbered = newItems.map((it, idx) => ({ ...it, sl_no: idx + 1 }))
+    const renumbered = normalizeSplitQtyLabels(newItems).map((it, idx) => ({ ...it, sl_no: idx + 1 }))
 
     // Only close modal if all pending selected items were committed
     const remainingIncluded = includedItems.filter(it => !orderedRowIds.has(it.id))
@@ -2444,28 +2536,61 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
 
                     {/* Original Order Qty */}
                     <td className="p-2.5 text-center font-bold text-slate-600">
-                      {r.totalQty} {r.uom}
+                      <div>{formatQtyValue(r.totalQty)} {r.uom}</div>
+                      {r.groupTotalQty > r.totalQty && (
+                        <span className="block text-[9px] font-mono text-indigo-700">
+                          {formatQtyValue(r.totalQty)} OF {formatQtyValue(r.groupTotalQty)}
+                        </span>
+                      )}
                     </td>
 
-                    {/* PO Qty (Editable) */}
-                    <td className="p-2.5 text-center bg-amber-50/20">
+                    {/* PO Qty (Editable with live X OF TOTAL + auto balance & split) */}
+                    <td className="p-2.5 text-center bg-amber-50/20 min-w-[165px]">
                       <div className="flex items-center justify-center space-x-1">
                         <input
                           type="number"
                           min="1"
                           max={r.totalQty}
-                          value={r.poQty}
+                          aria-label={`PO Qty for item ${rowItemLabel}`}
+                          value={r.poQty === 0 ? '' : r.poQty}
                           disabled={!r.included}
-                          onChange={e => handleUpdateItem(r.id, 'poQty', Math.min(r.totalQty, Math.max(1, Number(e.target.value))))}
+                          onChange={e => {
+                            const raw = e.target.value
+                            const nextVal = raw === '' ? 0 : Math.min(r.totalQty, Math.max(0, Number(raw)))
+                            handleUpdateItem(r.id, 'poQty', nextVal)
+                          }}
+                          onBlur={() => {
+                            if (r.poQty < 1) handleUpdateItem(r.id, 'poQty', 1)
+                          }}
                           className="w-16 border border-amber-300 rounded px-1.5 py-1 text-center font-bold text-xs bg-white text-slate-900"
                         />
                         <span className="text-[10px] text-slate-500 font-mono">{r.uom}</span>
+                        {r.included && r.poQty >= 1 && r.poQty < r.totalQty && (
+                          <button
+                            type="button"
+                            onClick={() => handleSplitPendingRow(r.id)}
+                            title={`Split into ${formatQtyValue(r.poQty)} OF ${formatQtyValue(r.groupTotalQty)} and Balance ${formatQtyValue(Math.round((r.totalQty - r.poQty) * 100) / 100)} OF ${formatQtyValue(r.groupTotalQty)}`}
+                            className="px-1.5 py-1 rounded bg-amber-100 hover:bg-amber-200 text-amber-900 border border-amber-300 text-[10px] font-bold flex items-center gap-0.5 cursor-pointer shrink-0"
+                          >
+                            <Split className="h-3 w-3" />
+                            <span>Split</span>
+                          </button>
+                        )}
                       </div>
-                      {r.poQty < r.totalQty && (
-                        <span className="block text-[9px] text-amber-700 font-bold mt-0.5">
-                          Will split: {r.totalQty - r.poQty} in Stock
-                        </span>
-                      )}
+                      {r.poQty >= 1 && r.poQty < r.totalQty && (() => {
+                        const balQty = Math.round((r.totalQty - r.poQty) * 100) / 100
+                        const totFmt = formatQtyValue(r.groupTotalQty)
+                        return (
+                          <div className="mt-1 space-y-0.5 text-[10px] font-mono leading-tight">
+                            <span className="inline-block px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 font-bold">
+                              {formatQtyValue(r.poQty)} OF {totFmt}
+                            </span>
+                            <span className="block text-indigo-700 font-bold">
+                              Balance: {formatQtyValue(balQty)} OF {totFmt}
+                            </span>
+                          </div>
+                        )
+                      })()}
                     </td>
 
                     {/* Unit Price (Editable) */}

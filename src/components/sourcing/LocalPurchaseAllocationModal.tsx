@@ -10,6 +10,7 @@ import {
   resolveItemLCode,
   generateNextPONumber,
   getDefaultPOPrefix,
+  normalizeSplitQtyLabels,
 } from '../../services/sourcingEngine'
 import { db } from '../../services/db'
 
@@ -329,7 +330,7 @@ export const LocalPurchaseAllocationModal: React.FC<LocalPurchaseAllocationModal
     })
 
     // Sequential renumbering of SL NO
-    const renumbered = newItems.map((it, idx) => ({ ...it, sl_no: idx + 1 }))
+    const renumbered = normalizeSplitQtyLabels(newItems).map((it, idx) => ({ ...it, sl_no: idx + 1 }))
     onApplyLocalPurchase(renumbered)
     onClose()
 

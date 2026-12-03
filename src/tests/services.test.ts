@@ -15,6 +15,8 @@ import {
   buildSupplierPOPdfBytes,
   isLocalPurchaseProductCode,
   resolveItemLCode,
+  computeClientItemGroupTotal,
+  normalizeSplitQtyLabels,
 } from '../services/sourcingEngine'
 import { computeCIPLPackageSummaries } from '../services/ciplDocuments'
 import {
@@ -487,5 +489,32 @@ describe('DBService Full Operational Lifecycle & Backend Sync', () => {
     expect(ciplSummary.subtotalAmount).toBe(5000)
     expect(ciplSummary.discount).toBe(3250)
     expect(ciplSummary.totalAmount).toBe(1750)
+  })
+
+  it('computes Client PO Item group totals and synchronizes X OF TOTAL labels across Stock and Local splits (e.g. 14 OF 64, 35 OF 64, 15 OF 64)', () => {
+    const groupedRows: { id: string; client_po_item_no: string; qty: number | string; split_qty?: string }[] = [
+      { id: 'r1', client_po_item_no: '12', qty: 14 },
+      { id: 'r2', client_po_item_no: '12', qty: 35 },
+      { id: 'r3', client_po_item_no: '12', qty: 15 },
+    ]
+    expect(computeClientItemGroupTotal(groupedRows, groupedRows[1])).toBe(64)
+
+    const labeled = normalizeSplitQtyLabels(groupedRows)
+    expect(labeled[0].qty).toBe('14 OF 64')
+    expect(labeled[1].qty).toBe('35 OF 64')
+    expect(labeled[2].qty).toBe('15 OF 64')
+
+    // Standalone 50 pc split -> 35 OF 50 and 15 OF 50
+    const ungroupedSplit = normalizeSplitQtyLabels([
+      { id: 'u1', client_po_item_no: '99', qty: 35 },
+      { id: 'u2', client_po_item_no: '99', qty: 15 },
+    ])
+    expect(ungroupedSplit[0].qty).toBe('35 OF 50')
+    expect(ungroupedSplit[1].qty).toBe('15 OF 50')
+
+    // Single remaining row unwraps cleanly
+    const singleRemaining = normalizeSplitQtyLabels([labeled[0]])
+    expect(singleRemaining[0].qty).toBe(14)
+    expect(singleRemaining[0].split_qty).toBeUndefined()
   })
 })

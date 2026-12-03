@@ -28,6 +28,100 @@ export function extractTotalQtyNumber(qtyStr: number | string | undefined | null
   return extractQtyNumber(qtyStr)
 }
 
+export function formatQtyValue(val: number): string {
+  const rounded = Math.round(val * 100) / 100
+  return Number.isInteger(rounded) ? String(rounded) : String(rounded)
+}
+
+export function getClientItemGroupKey(item: { client_po_item_no?: string; group_id?: string }): string {
+  const cNo = String(item.client_po_item_no || '').trim()
+  if (cNo) return `po:${cNo}`
+  const gId = String(item.group_id || '').trim()
+  if (gId) return `grp:${gId}`
+  return ''
+}
+
+/**
+ * Computes the total required quantity across all active (non-rejected) rows
+ * sharing the same Client PO Item No (or group_id), so partial/multi-source splits
+ * display the true overall fraction (e.g. "35 OF 64" when Stock has 14 + Local has 50).
+ */
+export function computeClientItemGroupTotal(
+  allItems: { id?: string; client_po_item_no?: string; group_id?: string; qty?: number | string; total_qty?: number; is_rejected?: boolean }[],
+  targetItem: { id?: string; client_po_item_no?: string; group_id?: string; qty?: number | string; total_qty?: number }
+): number {
+  const key = getClientItemGroupKey(targetItem)
+  const targetQty = extractQtyNumber(targetItem.qty)
+  if (!key) {
+    return Math.max(targetQty, extractTotalQtyNumber(targetItem.qty), Number(targetItem.total_qty || 0))
+  }
+  const activeSiblings = allItems.filter(it => !it.is_rejected && getClientItemGroupKey(it) === key)
+  if (activeSiblings.length <= 1) {
+    return Math.max(targetQty, extractTotalQtyNumber(targetItem.qty), Number(targetItem.total_qty || 0))
+  }
+  const sum = activeSiblings.reduce((acc, it) => acc + extractQtyNumber(it.qty), 0)
+  return Math.round(sum * 100) / 100
+}
+
+/**
+ * Synchronizes "X OF TOTAL" split labels across all active rows grouped by Client PO Item No.
+ * Groups with 2+ rows receive consistent "<batch> OF <groupTotal>" labels; single-row groups unwrap cleanly.
+ */
+export function normalizeSplitQtyLabels<T extends {
+  id?: string
+  client_po_item_no?: string
+  group_id?: string
+  qty: number | string
+  split_qty?: string
+  total_qty?: number
+  is_rejected?: boolean
+}>(items: T[]): T[] {
+  const groupTotals = new Map<string, { count: number; total: number; groupId: string }>()
+
+  items.forEach(it => {
+    if (it.is_rejected) return
+    const key = getClientItemGroupKey(it)
+    if (!key) return
+    const cur = groupTotals.get(key) || {
+      count: 0,
+      total: 0,
+      groupId: it.group_id || `grp-${String(it.client_po_item_no || '').trim() || key}`,
+    }
+    cur.count += 1
+    cur.total = Math.round((cur.total + extractQtyNumber(it.qty)) * 100) / 100
+    if (!cur.groupId && it.group_id) cur.groupId = it.group_id
+    groupTotals.set(key, cur)
+  })
+
+  return items.map(it => {
+    if (it.is_rejected) return it
+    const key = getClientItemGroupKey(it)
+    const grp = key ? groupTotals.get(key) : undefined
+    const batchQty = extractQtyNumber(it.qty)
+
+    if (grp && grp.count > 1 && grp.total > 0) {
+      const label = `${formatQtyValue(batchQty)} OF ${formatQtyValue(grp.total)}`
+      return {
+        ...it,
+        qty: label,
+        split_qty: label,
+        total_qty: grp.total,
+        group_id: grp.groupId,
+      }
+    }
+
+    if (it.split_qty || it.group_id || it.total_qty || (typeof it.qty === 'string' && /\bOF\b/i.test(it.qty))) {
+      const copy: any = { ...it, qty: batchQty }
+      delete copy.split_qty
+      delete copy.total_qty
+      delete copy.group_id
+      return copy as T
+    }
+
+    return it
+  })
+}
+
 export interface SourcingLineItem {
   id: string
   sl_no: number

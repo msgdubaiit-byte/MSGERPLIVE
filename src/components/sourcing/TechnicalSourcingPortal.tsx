@@ -60,6 +60,9 @@ import {
   generateStickerSummaryExcel,
   extractQtyNumber,
   extractTotalQtyNumber,
+  formatQtyValue,
+  computeClientItemGroupTotal,
+  normalizeSplitQtyLabels,
   isItemAvailableInStock,
   isLocalPurchaseProductCode,
   resolveItemLCode,
@@ -427,7 +430,10 @@ export const TechnicalSourcingPortal: React.FC = () => {
           client_po_item_no: it.clientPoItemNo || `${pos}`,
           item_code: it.itemCode || undefined,
           description: desc,
-          qty: it.requiredQty || 1,
+          qty: it.splitQty || it.requiredQty || 1,
+          ...(it.splitQty ? { split_qty: it.splitQty } : {}),
+          ...(it.totalQty ? { total_qty: it.totalQty } : {}),
+          ...(it.groupId ? { group_id: it.groupId } : {}),
           uom: 'PCS',
           heat_number: it.heatNumber || '',
           certificate_number: it.heatNumber ? `MTC-${it.heatNumber}.pdf` : '',
@@ -449,7 +455,8 @@ export const TechnicalSourcingPortal: React.FC = () => {
         }
       })
 
-      setItems(newItems)
+      const normalizedNewItems = normalizeSplitQtyLabels(newItems)
+      setItems(normalizedNewItems)
 
       // Automatically register the uploaded PDF as a real-time Sales Order in db & Supabase Cloud
       const generatedSoNum = parsed.soNumber || `SO-2026-${db.getOrders().length + 116}`
@@ -459,7 +466,7 @@ export const TechnicalSourcingPortal: React.FC = () => {
         so_number: generatedSoNum,
         required_delivery_date: new Date(Date.now() + 14 * 86400000).toISOString().substring(0, 10),
         discount: parsed.discount,
-        items: newItems.map(it => ({
+        items: normalizedNewItems.map(it => ({
           item_code: it.item_code || `ITEM-${it.sl_no}`,
           item_description: it.description,
           heat_number: it.heat_number,
@@ -475,6 +482,9 @@ export const TechnicalSourcingPortal: React.FC = () => {
           remarks: it.remarks,
           supplier_name: it.supplier_name,
           supplier_po_number: it.supplier_po_number,
+          split_qty: it.split_qty,
+          total_qty: it.total_qty,
+          group_id: it.group_id,
           l_code: it.l_code,
           is_local: it.is_local,
           purchase_type: it.purchase_type,
@@ -489,7 +499,7 @@ export const TechnicalSourcingPortal: React.FC = () => {
         localStorage.setItem('msg_sourcing_active_so_id', createdRes.order.id)
 
         // Map order's actual line IDs onto items so future updates target exact items
-        const mappedItems: SourcingLineItem[] = newItems.map((it, idx) => {
+        const mappedItems: SourcingLineItem[] = normalizedNewItems.map((it, idx) => {
           const matchedOrderItem = createdRes.order!.items[idx]
           return {
             ...it,
@@ -549,7 +559,10 @@ export const TechnicalSourcingPortal: React.FC = () => {
         client_po_item_no: (it as any).client_po_item_no || `${idx + 1}`,
         item_code: it.item_code || undefined,
         description: desc,
-        qty: it.required_qty,
+        qty: (it as any).split_qty || it.required_qty,
+        ...((it as any).split_qty ? { split_qty: (it as any).split_qty } : {}),
+        ...((it as any).total_qty ? { total_qty: (it as any).total_qty } : {}),
+        ...((it as any).group_id ? { group_id: (it as any).group_id } : {}),
         uom: it.uom || 'PCS',
         heat_number: it.heat_number || '',
         certificate_number: it.certificate_number || (it.heat_number ? `MTC-${it.heat_number}.pdf` : ''),
@@ -590,8 +603,9 @@ export const TechnicalSourcingPortal: React.FC = () => {
       }
     })
 
-    setItems(newItems)
-    setStatusNotice(`Loaded ${newItems.length} line items from order ${order.so_number}!`)
+    const normalizedOrderItems = normalizeSplitQtyLabels(newItems)
+    setItems(normalizedOrderItems)
+    setStatusNotice(`Loaded ${normalizedOrderItems.length} line items from order ${order.so_number}!`)
   }
 
   const syncItemsToOrder = (updatedList: SourcingLineItem[]) => {
@@ -690,6 +704,15 @@ export const TechnicalSourcingPortal: React.FC = () => {
         const numQ = extractQtyNumber(updated.qty)
         if (field === 'qty' || field === 'unit_price') {
           updated.total_price = numQ * (updated.unit_price || 0)
+          if (field === 'qty') {
+            const ofMatch = String(value ?? '').trim().match(/^(\d+(?:\.\d+)?)\s+OF\s+(\d+(?:\.\d+)?)$/i)
+            if (ofMatch) {
+              updated.split_qty = `${ofMatch[1]} OF ${ofMatch[2]}`
+              updated.total_qty = parseFloat(ofMatch[2])
+            } else {
+              updated.split_qty = undefined
+            }
+          }
         }
         if (field === 'qty' || field === 'unit_weight_kg') {
           updated.total_net_weight_kg = Math.round(numQ * (updated.unit_weight_kg || 0) * 100) / 100
@@ -732,14 +755,14 @@ export const TechnicalSourcingPortal: React.FC = () => {
     })
   }
 
-  // Split item (Multi-heat / Partial Split with X OF Y notation)
+  // Split item (Multi-heat / Partial Split with X OF TOTAL across all matching Client PO Item siblings)
   const handleSplitItem = (idx: number) => {
     const parent = items[idx]
     if (!parent) return
 
     const rawQty = String(parent.qty || '1').trim()
     const currentBatchQty = extractQtyNumber(rawQty)
-    const totalQty = (parent as any).total_qty || extractTotalQtyNumber(rawQty) || currentBatchQty
+    const totalQty = computeClientItemGroupTotal(items, parent)
 
     if (currentBatchQty <= 1 && totalQty <= 1) {
       alert(`Item #${parent.client_po_item_no || parent.sl_no} has total quantity of ${totalQty} ${parent.uom}. Cannot split 1 pc into multiple integer units.`)
@@ -753,14 +776,14 @@ export const TechnicalSourcingPortal: React.FC = () => {
     let split1 = 1
     let split2 = 1
 
-    if (totalQty === 2 && currentBatchQty === 2) {
+    if (currentBatchQty === 2 && totalQty === 2) {
       // Direct clean split 1 OF 2 and 1 OF 2 without prompt
       split1 = 1
       split2 = 1
     } else {
       const defaultVal = Math.floor(currentBatchQty / 2) || 1
       const inputVal = prompt(
-        `Split Item #${parent.client_po_item_no || parent.sl_no} (${currentBatchQty} ${parent.uom} available in this batch of ${totalQty} total).\n\nEnter Qty for 1st batch (e.g. ${defaultVal} for "${defaultVal} OF ${totalQty}"):`,
+        `Split Item #${parent.client_po_item_no || parent.sl_no} (${currentBatchQty} ${parent.uom} available in this batch of ${formatQtyValue(totalQty)} total).\n\nEnter Qty for 1st batch (e.g. ${defaultVal} for "${defaultVal} OF ${formatQtyValue(totalQty)}"):`,
         String(defaultVal)
       )
       if (inputVal === null) return // Cancelled
@@ -769,13 +792,12 @@ export const TechnicalSourcingPortal: React.FC = () => {
         alert(`Please enter a valid partial quantity between 1 and ${currentBatchQty - 1}`)
         return
       }
-      split2 = currentBatchQty - split1
+      split2 = Math.round((currentBatchQty - split1) * 100) / 100
     }
 
-    const fmtTotal = Number.isInteger(totalQty) ? totalQty : Math.round(totalQty * 100) / 100
-    const fmt1 = Number.isInteger(split1) ? split1 : Math.round(split1 * 100) / 100
-    const fmt2 = Number.isInteger(split2) ? split2 : Math.round(split2 * 100) / 100
-
+    const fmtTotal = formatQtyValue(totalQty)
+    const fmt1 = formatQtyValue(split1)
+    const fmt2 = formatQtyValue(split2)
     const groupId = (parent as any).group_id || `grp-${parent.client_po_item_no || parent.sl_no}`
 
     const updatedParent: SourcingLineItem = {
@@ -786,7 +808,7 @@ export const TechnicalSourcingPortal: React.FC = () => {
       total_net_weight_kg: Math.round(split1 * parent.unit_weight_kg * 100) / 100,
       total_gross_weight_kg: Math.round(split1 * parent.unit_weight_kg * 1.15 * 100) / 100,
       group_id: groupId,
-      total_qty: fmtTotal,
+      total_qty: Number(fmtTotal),
     }
 
     const splitChild: SourcingLineItem = {
@@ -803,13 +825,15 @@ export const TechnicalSourcingPortal: React.FC = () => {
       certificate_number: '',
       remarks: `${parent.remarks || ''} [Split Part 2 - Alternate Heat]`.trim(),
       group_id: groupId,
-      total_qty: fmtTotal,
+      total_qty: Number(fmtTotal),
       parent_sl_no: parent.sl_no,
     }
 
     const updated = [...items]
     updated.splice(idx, 1, updatedParent, splitChild)
-    setItems(updated)
+    const normalized = normalizeSplitQtyLabels(updated)
+    setItems(normalized)
+    syncItemsToOrder(normalized)
     setStatusNotice(`Item #${parent.client_po_item_no || parent.sl_no} split into "${fmt1} OF ${fmtTotal}" and "${fmt2} OF ${fmtTotal}"!`)
   }
 
@@ -1056,7 +1080,9 @@ export const TechnicalSourcingPortal: React.FC = () => {
       }
     }
 
-    setItems(remainingItems)
+    const normalizedRemaining = normalizeSplitQtyLabels(remainingItems)
+    setItems(normalizedRemaining)
+    syncItemsToOrder(normalizedRemaining)
     setStatusNotice('Item removed successfully. View updated on this page.')
   }
 
@@ -1978,6 +2004,10 @@ export const TechnicalSourcingPortal: React.FC = () => {
                             qty: `${it.qty} ${it.uom}`,
                             sign: 'Alex Turner / MSG QA-04',
                             dateStr: new Date().toISOString().substring(0, 10),
+                            make: it.make,
+                            heatNo: it.heat_number,
+                            certificateRef: it.certificate_number,
+                            description: it.description,
                           }, true)
                           const docToMerge = await PDFDocument.load(stamped)
                           const pages = await mergedPdf.copyPages(docToMerge, docToMerge.getPageIndices())
@@ -2359,11 +2389,23 @@ export const TechnicalSourcingPortal: React.FC = () => {
                                 <td key={colKey} className="p-2.5 text-center">
                                   <div className="flex items-center space-x-1">
                                     <input
-                                      type="number"
-                                      min="1"
-                                      value={it.qty}
-                                      onChange={e => handleUpdateItem(it.id, 'qty', Number(e.target.value))}
-                                      className="w-14 border border-slate-200 rounded px-1 py-1 text-center font-bold text-xs"
+                                      type="text"
+                                      aria-label={`Quantity for item ${it.client_po_item_no || it.sl_no}`}
+                                      value={String(it.qty ?? '')}
+                                      onChange={e => {
+                                        const raw = e.target.value
+                                        const trimmed = raw.trim()
+                                        const nextVal = /^\d+(?:\.\d+)?$/.test(trimmed) ? Number(trimmed) : raw
+                                        handleUpdateItem(it.id, 'qty', nextVal)
+                                      }}
+                                      onBlur={() => {
+                                        setItems(prev => {
+                                          const normalized = normalizeSplitQtyLabels(prev)
+                                          syncItemsToOrder(normalized)
+                                          return normalized
+                                        })
+                                      }}
+                                      className="w-24 border border-slate-200 rounded px-1.5 py-1 text-center font-bold text-xs tabular-nums"
                                     />
                                     <input
                                       type="text"

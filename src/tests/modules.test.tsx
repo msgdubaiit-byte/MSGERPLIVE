@@ -2473,4 +2473,142 @@ describe('All 22 UI Modules, Auth Shell & Interactive Modals', () => {
     expect(screen.getByLabelText('Modal L-Code for item 2')).toBeEnabled()
     unmountModal()
   })
+
+  it('auto-calculates partial PO Qty and balance labels ("35 OF 50"/"15 OF 50" and "35 OF 64"/"15 OF 64") and renders X OF Y Qty visibly in Worksheet', () => {
+    mockBackendFetch()
+    db.resetToDefault()
+    setAuthToken('mock-token-admin')
+
+    // Case 1: Standalone 50 pcs pending item -> entering 35 shows "35 OF 50" and "Balance: 15 OF 50", Split creates both rows
+    let latestItems: any[] = []
+    const ws50 = {
+      id: 'WS-SPLIT-50',
+      client: 'STEELMARK MIDEAST W.L.L',
+      po_number: 'PO-8969',
+      msg_ref: 'MSG-1126-2259',
+      currency: 'AED' as const,
+      items: [
+        {
+          id: 'ROW-12-LOCAL',
+          sl_no: 1,
+          client_po_item_no: '12',
+          item_code: 'LSO150150RF',
+          l_code: 'LSO150150RF',
+          description: 'FLANGE 6", 150#, SLIP ON RF, A105N, ASME B16.5',
+          qty: 50,
+          uom: 'PCS',
+          heat_number: '',
+          certificate_number: '',
+          make: '',
+          remarks: '',
+          supplier_name: '',
+          supplier_po_number: '',
+          hs_code: '73079100',
+          country_of_origin: '',
+          unit_price: 136.5,
+          total_price: 6825,
+          unit_weight_kg: 5,
+          total_net_weight_kg: 250,
+          total_gross_weight_kg: 287.5,
+          package_no: '1',
+          is_local: true,
+          purchase_type: 'local_purchase' as const,
+        },
+      ],
+    }
+
+    const { unmount } = render(
+      <InPagePurchaseOrderTab
+        worksheetData={ws50}
+        selectedItemIds={new Set(['ROW-12-LOCAL'])}
+        onApply={updated => {
+          latestItems = updated
+        }}
+        onBack={() => {}}
+        showToast={() => {}}
+      />
+    )
+
+    const poQtyInput50 = screen.getByLabelText('PO Qty for item 12') as HTMLInputElement
+    fireEvent.change(poQtyInput50, { target: { value: '35' } })
+
+    expect(screen.getByText('35 OF 50')).toBeInTheDocument()
+    expect(screen.getByText('Balance: 15 OF 50')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: /Split/i }))
+    expect(latestItems).toHaveLength(2)
+    expect(latestItems[0].qty).toBe('35 OF 50')
+    expect(latestItems[1].qty).toBe('15 OF 50')
+    unmount()
+
+    // Case 2: Client PO Item 12 has Stock (14) + Local (50) = 64 -> entering 35 shows "35 OF 64" and "Balance: 15 OF 64"
+    const ws64 = {
+      ...ws50,
+      id: 'WS-SPLIT-64',
+      items: [
+        {
+          ...ws50.items[0],
+          id: 'ROW-12-STOCK',
+          sl_no: 1,
+          item_code: 'SO150150RFA105MFF-STOCK',
+          l_code: undefined,
+          description: 'SLIP ON FLANGE, 6", 150#, RF, A105N ASME B16.5 NACE MR0175',
+          qty: 14,
+          heat_number: '23/39697',
+          supplier_name: 'STOCK',
+          is_local: false,
+          purchase_type: 'regular' as const,
+        },
+        {
+          ...ws50.items[0],
+          sl_no: 2,
+        },
+      ],
+    }
+
+    let latest64: any[] = []
+    const { unmount: unmount64 } = render(
+      <InPagePurchaseOrderTab
+        worksheetData={ws64}
+        selectedItemIds={new Set(['ROW-12-LOCAL'])}
+        onApply={updated => {
+          latest64 = updated
+        }}
+        onBack={() => {}}
+        showToast={() => {}}
+      />
+    )
+
+    const poQtyInput64 = screen.getByLabelText('PO Qty for item 12') as HTMLInputElement
+    fireEvent.change(poQtyInput64, { target: { value: '35' } })
+    expect(screen.getByText('35 OF 64')).toBeInTheDocument()
+    expect(screen.getByText('Balance: 15 OF 64')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: /Split/i }))
+    expect(latest64).toHaveLength(3)
+    expect(latest64.map(it => it.qty)).toEqual(['14 OF 64', '35 OF 64', '15 OF 64'])
+    unmount64()
+
+    // Case 3: Worksheet Qty inputs display "14 OF 64", "35 OF 64", "15 OF 64" as visible text instead of blank
+    const orderRes = db.createSalesOrder({
+      customer_name: 'STEELMARK MIDEAST W.L.L',
+      po_number: 'PO-8969-SPLIT',
+      so_number: 'SO-TEST-SPLIT-64',
+      required_delivery_date: '2026-12-20',
+      items: [
+        { item_code: 'SO150150RFA105MFF-STOCK', item_description: 'SLIP ON FLANGE 6" 150# STOCK', required_qty: 14, client_po_item_no: '12', unit_price: 136.5 },
+        { item_code: 'LSO150150RF', item_description: 'FLANGE 6", 150#, SLIP ON RF, A105N', required_qty: 35, client_po_item_no: '12', unit_price: 136.5 },
+        { item_code: 'LSO150150RF', item_description: 'FLANGE 6", 150#, SLIP ON RF, A105N', required_qty: 15, client_po_item_no: '12', unit_price: 136.5 },
+      ],
+      userEmail: 'admin@msgoilfield.ae',
+    })
+    db.setActiveOrderId(orderRes.order!.id)
+
+    const { unmount: unmountWs } = render(<TechnicalSourcingPortal />)
+    const qtyInputs = screen.getAllByLabelText('Quantity for item 12') as HTMLInputElement[]
+    expect(qtyInputs).toHaveLength(3)
+    expect(qtyInputs.every(inp => inp.type === 'text')).toBe(true)
+    expect(qtyInputs.map(inp => inp.value)).toEqual(['14 OF 64', '35 OF 64', '15 OF 64'])
+    unmountWs()
+  })
 })
