@@ -1700,9 +1700,177 @@ export async function parseCustomerSOPDF(file: File): Promise<{
       }
     }
 
-    // Extract text strictly page by page in document layout order
+    // Extract text page by page in visual reading order (y DESC, x ASC),
+    // merging kerning fragments inside [...] TJ arrays so words like REDUCING or SLIP ON stay intact.
     const pages = loadedDoc.getPages()
-    const tokenRegex = /\((?:[^\\)]|\\.)*\)|<[0-9A-Fa-f]+>/g
+
+    const cleanDecodedText = (rawText: string) =>
+      rawText
+        .trim()
+        .replace(/\bHAT\s+NO\b/i, 'HEAT NO')
+        .replace(/\bHAT\s+NUMBR\b/i, 'HEAT NUMBER')
+        .replace(/\bBNKAN\b/i, 'BENKAN')
+        .replace(/\bASM\s+B/i, 'ASME B')
+        .replace(/\bCONC\.\s+RD\b/i, 'CONC. RED')
+        .replace(/\bRDUC\s*ING\b/i, 'REDUCING')
+        .replace(/\bREDUC\s+ING\b/g, 'REDUCING')
+        .replace(/\bGALVAN\s+ISED\b/g, 'GALVANISED')
+        .replace(/\bSL\s+IP\b/g, 'SLIP')
+        .replace(/\bCOUPL\s+ING\b/g, 'COUPLING')
+        .replace(/\bRD\.\s+T\b/i, 'RED. TEE')
+        .replace(/\bBL\s+IND\b/i, 'BLIND')
+        .replace(/\bOR\s+IF\s+ICE\b/i, 'ORIFICE')
+        .replace(/\bTAPP\s+ING\b/i, 'TAPPING')
+        .replace(/\bMACH\s+INED\b/i, 'MACHINED')
+        .replace(/\bLP\s+IPE/g, 'LPIPE')
+        .replace(/\bP\s+IPE\b/i, 'PIPE')
+        .replace(/\bO\s+IL\b/i, 'OIL')
+        .replace(/\bD\s+ISCOUNT\b/i, 'DISCOUNT')
+
+    const mulMat = (m1: number[], m2: number[]): number[] => [
+      m1[0] * m2[0] + m1[1] * m2[2],
+      m1[0] * m2[1] + m1[1] * m2[3],
+      m1[2] * m2[0] + m1[3] * m2[2],
+      m1[2] * m2[1] + m1[3] * m2[3],
+      m1[4] * m2[0] + m1[5] * m2[2] + m2[4],
+      m1[4] * m2[1] + m1[5] * m2[3] + m2[5],
+    ]
+
+    const extractStreamRuns = (streamStr: string) => {
+      const runs: Array<{ text: string; x: number; y: number; hasCoords: boolean; seq: number }> = []
+      const ctmStack: number[][] = []
+      let ctm = [1, 0, 0, 1, 0, 0]
+      let tm = [1, 0, 0, 1, 0, 0]
+      let tlm = [1, 0, 0, 1, 0, 0]
+      let leading = 0
+      let hasPositioned = false
+      let seq = 0
+
+      // Tokenize PDF literals (...), TJ arrays [...], numbers, hex <...>, or operators
+      const opTokenRegex = /\((?:\\.|[^\\)])*\)|\[(?:[^\[\]()]|\((?:\\.|[^\\)])*\))*\]|<<|>>|<[0-9A-Fa-f]*>|\/[^\s()<>\[\]\/%]+|[^\s()<>\[\]\/%]+/g
+      const tokens: string[] = []
+      let tokMatch: RegExpExecArray | null
+      while ((tokMatch = opTokenRegex.exec(streamStr)) !== null) {
+        tokens.push(tokMatch[0])
+      }
+
+      const operands: string[] = []
+      const pushRun = (rawJoined: string) => {
+        const cleaned = cleanDecodedText(rawJoined)
+        if (!cleaned) return
+        const eff = mulMat(tm, ctm)
+        runs.push({
+          text: cleaned,
+          x: eff[4],
+          y: eff[5],
+          hasCoords: hasPositioned,
+          seq: seq++
+        })
+      }
+
+      const decodeTJArray = (arrTok: string): string => {
+        const inner = arrTok.slice(1, -1)
+        const partRegex = /\((?:\\.|[^\\)])*\)|-?\d+(?:\.\d+)?/g
+        let out = ''
+        let pm: RegExpExecArray | null
+        while ((pm = partRegex.exec(inner)) !== null) {
+          const part = pm[0]
+          if (part.startsWith('(')) {
+            out += decodePDFString(part.slice(1, -1), cmap)
+          } else {
+            const kern = Number(part)
+            if (!Number.isNaN(kern) && kern <= -180 && out.length > 0 && !/\s$/.test(out)) {
+              out += ' '
+            }
+          }
+        }
+        return out
+      }
+
+      for (const tok of tokens) {
+        if (tok.startsWith('(') || tok.startsWith('[') || tok.startsWith('<') || tok.startsWith('/') || /^-?(?:\d+\.?\d*|\.\d+)$/.test(tok)) {
+          operands.push(tok)
+          continue
+        }
+        switch (tok) {
+          case 'q':
+            ctmStack.push([...ctm])
+            break
+          case 'Q':
+            if (ctmStack.length > 0) ctm = ctmStack.pop()!
+            break
+          case 'cm':
+            if (operands.length >= 6) {
+              const vals = operands.slice(-6).map(Number)
+              if (vals.every(v => !Number.isNaN(v))) {
+                ctm = mulMat(vals, ctm)
+                hasPositioned = true
+              }
+            }
+            break
+          case 'BT':
+            tm = [1, 0, 0, 1, 0, 0]
+            tlm = [1, 0, 0, 1, 0, 0]
+            break
+          case 'TL':
+            if (operands.length >= 1) {
+              const l = Number(operands[operands.length - 1])
+              if (!Number.isNaN(l)) leading = l
+            }
+            break
+          case 'Tm':
+            if (operands.length >= 6) {
+              const vals = operands.slice(-6).map(Number)
+              if (vals.every(v => !Number.isNaN(v))) {
+                tm = vals
+                tlm = [...vals]
+                hasPositioned = true
+              }
+            }
+            break
+          case 'Td':
+          case 'TD':
+            if (operands.length >= 2) {
+              const tx = Number(operands[operands.length - 2])
+              const ty = Number(operands[operands.length - 1])
+              if (!Number.isNaN(tx) && !Number.isNaN(ty)) {
+                if (tok === 'TD') leading = -ty
+                tlm = mulMat([1, 0, 0, 1, tx, ty], tlm)
+                tm = [...tlm]
+                hasPositioned = true
+              }
+            }
+            break
+          case 'T*':
+            tlm = mulMat([1, 0, 0, 1, 0, -leading], tlm)
+            tm = [...tlm]
+            hasPositioned = true
+            break
+          case 'Tj':
+          case "'":
+          case '"': {
+            if (tok === "'" || tok === '"') {
+              tlm = mulMat([1, 0, 0, 1, 0, -leading], tlm)
+              tm = [...tlm]
+              hasPositioned = true
+            }
+            const strOp = operands.slice().reverse().find(o => o.startsWith('('))
+            if (strOp) pushRun(decodePDFString(strOp.slice(1, -1), cmap))
+            break
+          }
+          case 'TJ': {
+            const arrOp = operands.slice().reverse().find(o => o.startsWith('['))
+            if (arrOp) pushRun(decodeTJArray(arrOp))
+            break
+          }
+          default:
+            break
+        }
+        operands.length = 0
+      }
+
+      return runs
+    }
 
     for (let p = 0; p < pages.length; p++) {
       const content = pages[p].node.Contents()
@@ -1716,41 +1884,46 @@ export async function parseCustomerSOPDF(file: File): Promise<{
         }
       }
 
+      const pageRuns: Array<{ text: string; x: number; y: number; hasCoords: boolean; seq: number }> = []
+      let pageSeqOffset = 0
       for (const s of streams) {
         try {
           const decoded = (decodePDFRawStream(s as any) as any).decode()
           const str = new TextDecoder('latin1').decode(decoded)
-          const lines = str.split(/[\r\n]+/)
-          for (const l of lines) {
-            let m: RegExpExecArray | null
-            while ((m = tokenRegex.exec(l)) !== null) {
-              const raw = m[0]
-              if (raw.startsWith('(')) {
-                let text = decodePDFString(raw.slice(1, -1), cmap).trim()
-                // Clean OCR / font encoding artifacts
-                text = text
-                  .replace(/\bHAT\s+NO\b/i, 'HEAT NO')
-                  .replace(/\bHAT\s+NUMBR\b/i, 'HEAT NUMBER')
-                  .replace(/\bBNKAN\b/i, 'BENKAN')
-                  .replace(/\bASM\s+B/i, 'ASME B')
-                  .replace(/\bCONC\.\s+RD\b/i, 'CONC. RED')
-                  .replace(/\bRDUC\s*ING\b/i, 'REDUCING')
-                  .replace(/\bRD\.\s+T\b/i, 'RED. TEE')
-                  .replace(/\bBL\s+IND\b/g, 'BLIND')
-                  .replace(/\bOR\s+IF\s+ICE\b/g, 'ORIFICE')
-                  .replace(/\bTAPP\s+ING\b/g, 'TAPPING')
-                  .replace(/\bMACH\s+INED\b/g, 'MACHINED')
-                  .replace(/\bLP\s+IPE/g, 'LPIPE')
-                  .replace(/\bP\s+IPE\b/g, 'PIPE')
-                  .replace(/\bO\s+IL\b/g, 'OIL')
-                  .replace(/\bD\s+ISCOUNT\b/g, 'DISCOUNT')
-                if (text) decodedLines.push(text)
-              }
-            }
+          const streamRuns = extractStreamRuns(str)
+          for (const r of streamRuns) {
+            pageRuns.push({ ...r, seq: pageSeqOffset + r.seq })
           }
+          pageSeqOffset += streamRuns.length + 1
         } catch {
           // Ignore stream error
         }
+      }
+      // Cluster runs into visual rows (within 2.5pt y) sorted top-to-bottom (y DESC), then left-to-right (x ASC)
+      const positioned = pageRuns.filter(r => r.hasCoords).sort((a, b) => (b.y - a.y) || (a.x - b.x) || (a.seq - b.seq))
+      const unpositioned = pageRuns.filter(r => !r.hasCoords).sort((a, b) => a.seq - b.seq)
+      const orderedRuns: typeof pageRuns = []
+      let rowBucket: typeof pageRuns = []
+      let rowBaseY: number | null = null
+      for (const r of positioned) {
+        if (rowBaseY === null || Math.abs(r.y - rowBaseY) <= 2.5) {
+          if (rowBaseY === null) rowBaseY = r.y
+          rowBucket.push(r)
+        } else {
+          rowBucket.sort((a, b) => (a.x - b.x) || (a.seq - b.seq))
+          orderedRuns.push(...rowBucket)
+          rowBucket = [r]
+          rowBaseY = r.y
+        }
+      }
+      if (rowBucket.length > 0) {
+        rowBucket.sort((a, b) => (a.x - b.x) || (a.seq - b.seq))
+        orderedRuns.push(...rowBucket)
+      }
+      orderedRuns.push(...unpositioned)
+
+      for (const run of orderedRuns) {
+        decodedLines.push(run.text)
       }
     }
   } catch (err) {
@@ -2067,11 +2240,14 @@ export async function parseCustomerSOPDF(file: File): Promise<{
       if (/^(?:total|amount\s*in\s*words|sub\s*total|standard\s*rate|vat)/i.test(cur)) break
       if (/^(?:#|Item\s*&?\s*Description|Client\s*PO)/i.test(cur)) break
 
-      // Stop if next item start: e.g. standalone "2", "3" followed by item code or non-numeric line
+      // Stop if next item start: e.g. standalone row # followed by an item code, or next sequential pos + description
       if (/^\d{1,3}$/.test(cur)) {
         const nextPos = parseInt(cur, 10)
+        if (i + 1 < lines.length && isItemCode(lines[i + 1])) {
+          break
+        }
         if (nextPos === (pos || 0) + 1) {
-          if (i + 1 < lines.length && (isItemCode(lines[i + 1]) || (!/^[\d.,]+$/.test(lines[i + 1]) && !/^(?:pcs|ea|nos)$/i.test(lines[i + 1])))) {
+          if (i + 1 < lines.length && !/^[\d.,]+$/.test(lines[i + 1]) && !/^(?:pcs|ea|nos)$/i.test(lines[i + 1])) {
             break
           }
         }
@@ -2094,9 +2270,12 @@ export async function parseCustomerSOPDF(file: File): Promise<{
         }
       }
 
-      // Heat number detection (support slashes e.g. 23/39490)
-      const heatMatch = cur.match(/HEAT\s*(?:NO|NUMBER|#)?[\s:]+([A-Za-z0-9\-_/]+)/i)
-      if (heatMatch) heatNumber = heatMatch[1].trim()
+      // Heat number detection (support slashes e.g. 23/39490 and multi-heat specs e.g. 65N11M052(3)/65N11M052-1(1))
+      const heatMatch = cur.match(/HEAT\s*(?:NO|NUMBER|#)?[\s:]+(.+?)(?=,?\s*(?:\bLN\b|\bLOC\b|\bLOCATION\b|$))/i)
+      if (heatMatch) {
+        const rawHeatStr = heatMatch[1].trim()
+        if (rawHeatStr) heatNumber = rawHeatStr
+      }
 
       // Location detection
       const locMatch = cur.match(/LN[\s:]+([A-Za-z0-9\-_]+)/i) || cur.match(/LOC[\s:]+([A-Za-z0-9\-_]+)/i)
@@ -2121,9 +2300,18 @@ export async function parseCustomerSOPDF(file: File): Promise<{
         continue
       }
 
-      // Otherwise it's description
+      // Otherwise it's description (preserve any description prefix appearing before HEAT NO / LN on the same line)
       if (!heatMatch && !locMatch && cur.length > 2) {
         descLines.push(cur)
+      } else {
+        const cutIdx = Math.min(
+          heatMatch && typeof heatMatch.index === 'number' ? heatMatch.index : cur.length,
+          locMatch && typeof locMatch.index === 'number' ? locMatch.index : cur.length
+        )
+        if (cutIdx > 2) {
+          const descPrefix = cur.slice(0, cutIdx).trim().replace(/[,;\s-]+$/, '')
+          if (descPrefix.length > 2) descLines.push(descPrefix)
+        }
       }
       i++
     }
@@ -2132,21 +2320,46 @@ export async function parseCustomerSOPDF(file: File): Promise<{
     let qty = 1
     let rate = 0
 
-    // Strict mathematical validation: find (qty * rate = amount)
-    let foundMathMatch = false
-    for (let k = 0; k <= numTokens.length - 3; k++) {
-      const qCand = parseFloat(numTokens[k])
-      const rCand = parseFloat(numTokens[k + 1])
-      const aCand = parseFloat(numTokens[k + 2])
-      if (qCand > 0 && rCand > 0 && aCand > 0 && Math.abs(qCand * rCand - aCand) < 0.5) {
-        qty = Math.round(qCand) || 1
-        rate = rCand
-        if (k > 0) {
-          clientPoItemNo = numTokens[k - 1]
+    const findBestMathMatch = (arr: string[]): number => {
+      // Pass 1 (strict 2-decimal rounding tolerance, rightmost / Amount column first)
+      for (let k = arr.length - 3; k >= 0; k--) {
+        const qCand = parseFloat(arr[k])
+        const rCand = parseFloat(arr[k + 1])
+        const aCand = parseFloat(arr[k + 2])
+        if (qCand > 0 && rCand > 0 && aCand > 0 && Math.abs(qCand * rCand - aCand) <= Math.max(0.05, aCand * 0.002)) {
+          return k
         }
-        foundMathMatch = true
-        break
       }
+      // Pass 2 (relaxed tolerance fallback, still rightmost first to avoid coincidental prefix products like 19 * 3 ~= 56.55)
+      for (let k = arr.length - 3; k >= 0; k--) {
+        const qCand = parseFloat(arr[k])
+        const rCand = parseFloat(arr[k + 1])
+        const aCand = parseFloat(arr[k + 2])
+        if (qCand > 0 && rCand > 0 && aCand > 0 && Math.abs(qCand * rCand - aCand) < 0.5) {
+          return k
+        }
+      }
+      return -1
+    }
+
+    // Drop duplicate leading row position token if it leaked into numTokens before Client PO Item No + math triple
+    if (pos && numTokens.length >= 4 && numTokens[0] === String(pos)) {
+      const rest = numTokens.slice(1)
+      if (findBestMathMatch(rest) >= 0 || numTokens.length >= 5) {
+        numTokens.shift()
+      }
+    }
+
+    // Strict mathematical validation: find (qty * rate = amount)
+    const bestK = findBestMathMatch(numTokens)
+    let foundMathMatch = false
+    if (bestK >= 0) {
+      qty = Math.round(parseFloat(numTokens[bestK])) || 1
+      rate = parseFloat(numTokens[bestK + 1])
+      if (bestK > 0) {
+        clientPoItemNo = numTokens[bestK - 1]
+      }
+      foundMathMatch = true
     }
 
     if (!foundMathMatch) {

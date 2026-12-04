@@ -11,6 +11,7 @@ import {
   generateNextPONumber,
   getDefaultPOPrefix,
   normalizeSplitQtyLabels,
+  isMeaningfulItem,
 } from '../../services/sourcingEngine'
 import { db } from '../../services/db'
 
@@ -290,7 +291,7 @@ export const LocalPurchaseAllocationModal: React.FC<LocalPurchaseAllocationModal
           is_local: true,
           purchase_type: 'local_purchase',
           remarks: originalItem.remarks ? `${originalItem.remarks}; Local Purchase (${lCode})` : `Local Purchase (${lCode})`,
-          is_machined: true
+          is_machined: Boolean(originalItem.is_machined || isMeaningfulItem({ description: originalItem.description, remarks: originalItem.remarks }))
         })
         appliedCount++
       } 
@@ -321,7 +322,7 @@ export const LocalPurchaseAllocationModal: React.FC<LocalPurchaseAllocationModal
           is_local: true,
           purchase_type: 'local_purchase',
           remarks: `Local Purchase (${lCode})`,
-          is_machined: true
+          is_machined: Boolean(originalItem.is_machined || isMeaningfulItem({ description: originalItem.description, remarks: originalItem.remarks }))
         })
 
         splitCount++

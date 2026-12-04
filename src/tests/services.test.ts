@@ -17,6 +17,7 @@ import {
   resolveItemLCode,
   computeClientItemGroupTotal,
   normalizeSplitQtyLabels,
+  expandMultiHeatStockItems,
 } from '../services/sourcingEngine'
 import { computeCIPLPackageSummaries } from '../services/ciplDocuments'
 import {
@@ -24,6 +25,7 @@ import {
   isValidPdfBytes,
   registerUploadedCertificate,
   getUploadedCertificateBytes,
+  getAllVaultHeatOptions,
 } from '../services/certificateVault'
 
 describe('Frontend API & Token Client', () => {
@@ -516,5 +518,145 @@ describe('DBService Full Operational Lifecycle & Backend Sync', () => {
     const singleRemaining = normalizeSplitQtyLabels([labeled[0]])
     expect(singleRemaining[0].qty).toBe(14)
     expect(singleRemaining[0].split_qty).toBeUndefined()
+  })
+
+  it('merges PDF TJ kerning words, sorts Zoho text by visual coordinates (y DESC, x ASC), guards duplicate position numbers, and parses multi-heat specs', async () => {
+    const doc = await PDFDocument.create()
+    const page = doc.addPage([600, 800])
+    const rawStreamContent = [
+      'BT',
+      '/F1 10 Tf',
+      // Deliberately emit footer & out-of-order columns in stream order to verify (y DESC, x ASC) reconstruction
+      '1 0 0 1 50 400 Tm (Sub Total) Tj',
+      '1 0 0 1 520 750 Tm (Amount) Tj',
+      '1 0 0 1 450 750 Tm (Rate) Tj',
+      '1 0 0 1 380 750 Tm (Qty) Tj',
+      '1 0 0 1 310 750 Tm (Client PO Item No) Tj',
+      '1 0 0 1 80 750 Tm (Item & Description) Tj',
+      '1 0 0 1 30 750 Tm (#) Tj',
+      '1 0 0 1 30 780 Tm (Sales Order# MSG-1126-2259) Tj',
+      '1 0 0 1 30 765 Tm (Ref# : PO-9988) Tj',
+      // Item 21 with kerning TJ split word & multi-heat annotation
+      '1 0 0 1 520 650 Tm (400.00) Tj',
+      '1 0 0 1 450 650 Tm (100.00) Tj',
+      '1 0 0 1 380 650 Tm (4) Tj',
+      '1 0 0 1 310 650 Tm (17) Tj',
+      '1 0 0 1 80 635 Tm [(REDUC) 25 (ING TEE 6"X3", WPL6, HEAT NO: 65N11M052\\(3\\)/65N11M052-1\\(1\\) LN: EB-1)] TJ',
+      '1 0 0 1 30 650 Tm (21) Tj',
+      '1 0 0 1 80 650 Tm (RT150150WP6-STOCK) Tj',
+      // Item 24 where duplicate row pos (24) appears before Client PO 19, Qty 3, Rate 56.55, Amount 169.65
+      '1 0 0 1 30 580 Tm (24) Tj',
+      '1 0 0 1 80 580 Tm (SO503KA105NJD-STOCK) Tj',
+      '1 0 0 1 80 565 Tm [(GALVAN) 18 (ISED ) (SL) 15 (IP ON FLANGE)] TJ',
+      '1 0 0 1 300 580 Tm (24) Tj',
+      '1 0 0 1 325 580 Tm (19) Tj',
+      '1 0 0 1 380 580 Tm (3) Tj',
+      '1 0 0 1 450 580 Tm (56.55) Tj',
+      '1 0 0 1 520 580 Tm (169.65) Tj',
+      'ET',
+    ].join('\n')
+    const stream = doc.context.flateStream(rawStreamContent)
+    const ref = doc.context.register(stream)
+    page.node.set(PDFName.of('Contents'), ref)
+    const pdfBytes = await doc.save()
+    const pdfFile = new File([pdfBytes.slice().buffer], 'MSG-1126-2259.pdf', { type: 'application/pdf' })
+
+    const parsed = await parseCustomerSOPDF(pdfFile)
+    expect(parsed.items).toHaveLength(2)
+
+    const item21 = parsed.items[0]
+    expect(item21.clientPoItemNo).toBe('17')
+    expect(item21.requiredQty).toBe(4)
+    expect(item21.itemDescription).toContain('REDUCING TEE')
+    expect(item21.itemDescription).not.toContain('REDUC ING')
+    expect(item21.heatNumber).toBe('65N11M052(3)/65N11M052-1(1)')
+
+    const item24 = parsed.items[1]
+    expect(item24.clientPoItemNo).toBe('19')
+    expect(item24.requiredQty).toBe(3)
+    expect(item24.rate).toBe(56.55)
+    expect(item24.itemDescription).toContain('GALVANISED')
+    expect(item24.itemDescription).toContain('SLIP ON')
+    expect(item24.itemDescription).not.toContain('GALVAN ISED')
+    expect(item24.itemDescription).not.toContain('SL IP')
+  })
+
+  it('extracts Excel Certificate No, deduplicates vault heat options, and auto-splits multi-heat stock (1 + 3 = 4)', async () => {
+    // 1. Single-row Excel parsing preserves Certificate No -> DB -> Master Stock View
+    const wb = XLSX.utils.book_new()
+    const ws = XLSX.utils.aoa_to_sheet([
+      ['Item Name', 'Description', 'Heat Number', 'Certificate No', 'Stock On Hand', 'Supplier', 'Warehouse Location'],
+      ['RT15080WP6-STOCK', 'REDUCING TEE 6"X3", WPL6', '65N11M052', 'T202311820106', 1, 'BENKAN THAILAND', 'LN-EB1'],
+      ['RT15080WP6-STOCK', 'REDUCING TEE 6"X3", WPL6', '65N11M052-1', 'T202311820106', 3, 'BENKAN THAILAND', 'LN-EB1'],
+    ])
+    XLSX.utils.book_append_sheet(wb, ws, 'Stock')
+    const xlsxBuf = XLSX.write(wb, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer
+
+    const parsedExcel = parseExcelBuffer(xlsxBuf)
+    expect(parsedExcel.validCount).toBe(2)
+    expect(parsedExcel.rows[0].certificate_number).toBe('T202311820106')
+    expect(parsedExcel.rows[0].selected_mtc_ref).toBe('T202311820106')
+    expect(parsedExcel.rows[1].certificate_number).toBe('T202311820106')
+
+    db.importExcelStock(parsedExcel.rows, 'stock.xlsx', 'excel-admin@msgoilfield.ae')
+    const stockView = db.getMasterStockView()
+    const lotPrimary = stockView.find(l => l.heat_number === '65N11M052')!
+    const lotSecondary = stockView.find(l => l.heat_number === '65N11M052-1')!
+    expect(lotPrimary.certificate_number).toBe('T202311820106')
+    expect(lotSecondary.certificate_number).toBe('T202311820106')
+
+    // 2. Vault options deduplicate repeated entries for the same heat and retain certificateNumber (even when description uses 6"*3")
+    const duplicateExtraLots = [
+      ...stockView.map(l => ({ ...l, item_description: 'REDUCING TEE 6"*3". SCH.XS, WPL6' })),
+      { ...lotPrimary, available_qty: 0, physical_qty: 0 },
+    ]
+    const options = await getAllVaultHeatOptions(
+      'REDUCING TEE 6"X3", WPL6',
+      duplicateExtraLots as any,
+      db.getMTCs(),
+      'RT15080WP6-STOCK'
+    )
+    const heatPrimaryOpts = options.filter(o => o.heatNumber.toUpperCase() === '65N11M052')
+    expect(heatPrimaryOpts).toHaveLength(1)
+    expect(heatPrimaryOpts[0].certificateNumber).toBe('T202311820106')
+
+    // 3. Multi-heat stock auto-split divides 4 pcs across 65N11M052 (1 pc) and 65N11M052-1 (3 pcs) with Excel Cert #
+    const expanded = expandMultiHeatStockItems(
+      [
+        {
+          id: 'ROW-17',
+          sl_no: 21,
+          client_po_item_no: '17',
+          item_code: 'RT15080WP6-STOCK',
+          description: 'REDUCING TEE 6"X3", WPL6, MACHINED FROM S.80 TO S.40',
+          qty: 4,
+          uom: 'PCS',
+          heat_number: '65N11M052',
+          certificate_number: '',
+          make: '',
+          remarks: '',
+          supplier_name: 'STOCK',
+          supplier_po_number: '',
+          hs_code: '73079300',
+          country_of_origin: '',
+          unit_price: 200,
+          total_price: 800,
+          unit_weight_kg: 5,
+          total_net_weight_kg: 20,
+          total_gross_weight_kg: 23,
+          package_no: 'PKG # 1',
+        },
+      ],
+      stockView as any,
+      db.getMTCs()
+    )
+
+    expect(expanded).toHaveLength(2)
+    expect(expanded[0].heat_number).toBe('65N11M052')
+    expect(expanded[0].qty).toBe('1 OF 4')
+    expect(expanded[0].certificate_number).toBe('T202311820106')
+    expect(expanded[1].heat_number).toBe('65N11M052-1')
+    expect(expanded[1].qty).toBe('3 OF 4')
+    expect(expanded[1].certificate_number).toBe('T202311820106')
   })
 })

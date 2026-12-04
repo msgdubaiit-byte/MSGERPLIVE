@@ -66,6 +66,9 @@ import {
   isItemAvailableInStock,
   isLocalPurchaseProductCode,
   resolveItemLCode,
+  resolveStockLotCertInfo,
+  expandMultiHeatStockItems,
+  parseMultiHeatSpec,
 } from '../../services/sourcingEngine'
 import {
   generateStickersPdf,
@@ -424,6 +427,7 @@ export const TechnicalSourcingPortal: React.FC = () => {
         const pos = it.position || idx + 1
         const isLCodeProd = isLocalPurchaseProductCode(it.itemCode)
         const resolvedLCode = resolveItemLCode(it.itemCode, (it as any).lCode)
+        const stockInfo = it.heatNumber ? resolveStockLotCertInfo(it.heatNumber, masterStock, dbMtcs) : null
         return {
           id: `ITM-PDF-${pos}-${Date.now()}`,
           sl_no: pos,
@@ -436,13 +440,13 @@ export const TechnicalSourcingPortal: React.FC = () => {
           ...(it.groupId ? { group_id: it.groupId } : {}),
           uom: 'PCS',
           heat_number: it.heatNumber || '',
-          certificate_number: it.heatNumber ? `MTC-${it.heatNumber}.pdf` : '',
-          make: detectedMake,
+          certificate_number: stockInfo?.certRef || '',
+          make: detectedMake || stockInfo?.make || '',
           remarks: isMachined ? 'Machined/Fabricated item' : (it.location ? `Loc: ${it.location}` : ''),
           supplier_name: (it as any).supplierName || (it as any).supplier_name || '',
           supplier_po_number: (it as any).supplierPoNumber || (it as any).supplier_po_number || '',
           hs_code: detectedHS,
-          country_of_origin: detectedCOO,
+          country_of_origin: detectedCOO || stockInfo?.countryOfOrigin || '',
           unit_price: unitP,
           total_price: (it.requiredQty || 1) * unitP,
           unit_weight_kg: unitWt,
@@ -455,7 +459,7 @@ export const TechnicalSourcingPortal: React.FC = () => {
         }
       })
 
-      const normalizedNewItems = normalizeSplitQtyLabels(newItems)
+      const normalizedNewItems = expandMultiHeatStockItems(newItems, masterStock, dbMtcs, { autoAssignBlankStockHeats: true })
       setItems(normalizedNewItems)
 
       // Automatically register the uploaded PDF as a real-time Sales Order in db & Supabase Cloud
@@ -565,7 +569,12 @@ export const TechnicalSourcingPortal: React.FC = () => {
         ...((it as any).group_id ? { group_id: (it as any).group_id } : {}),
         uom: it.uom || 'PCS',
         heat_number: it.heat_number || '',
-        certificate_number: it.certificate_number || (it.heat_number ? `MTC-${it.heat_number}.pdf` : ''),
+        certificate_number: (() => {
+          const existingCert = String(it.certificate_number || '').trim()
+          const isSynthetic = !existingCert || /^MTC-.*\.pdf$/i.test(existingCert)
+          const stockCert = it.heat_number ? resolveStockLotCertInfo(it.heat_number, masterStock, dbMtcs).certRef : ''
+          return (isSynthetic && stockCert) ? stockCert : existingCert
+        })(),
         make: detectedMake,
         remarks: it.remarks || (it.location ? `Yard: ${it.location}` : ''),
         supplier_name: (it as any).supplier_name || '',
@@ -603,7 +612,7 @@ export const TechnicalSourcingPortal: React.FC = () => {
       }
     })
 
-    const normalizedOrderItems = normalizeSplitQtyLabels(newItems)
+    const normalizedOrderItems = expandMultiHeatStockItems(newItems, masterStock, dbMtcs)
     setItems(normalizedOrderItems)
     setStatusNotice(`Loaded ${normalizedOrderItems.length} line items from order ${order.so_number}!`)
   }
@@ -673,23 +682,28 @@ export const TechnicalSourcingPortal: React.FC = () => {
   const handleApplyHeatSelection = (
     id: string,
     heat: string,
-    meta?: { fileName?: string; isBenkan?: boolean; make?: string; countryOfOrigin?: string }
+    meta?: { fileName?: string; certificateNumber?: string; isBenkan?: boolean; make?: string; countryOfOrigin?: string }
   ) => {
     const trimmedHeat = heat.trim()
     setItems(prev => {
       const updatedList = prev.map(it => {
         if (it.id !== id) return it
+        const stockInfo = trimmedHeat ? resolveStockLotCertInfo(trimmedHeat, masterStock, dbMtcs) : null
+        const resolvedCert = !trimmedHeat
+          ? ''
+          : (meta?.certificateNumber || stockInfo?.certRef || meta?.fileName || '')
         const updated: SourcingLineItem = {
           ...it,
           heat_number: heat,
-          certificate_number: !trimmedHeat ? '' : (meta?.fileName || ''),
-          make: meta?.make || (meta?.isBenkan ? 'BENKAN THAILAND CORP' : it.make),
-          country_of_origin: meta?.countryOfOrigin || (meta?.isBenkan ? 'Thailand' : it.country_of_origin),
+          certificate_number: resolvedCert,
+          make: meta?.make || stockInfo?.make || (meta?.isBenkan ? 'BENKAN THAILAND CORP' : it.make),
+          country_of_origin: meta?.countryOfOrigin || stockInfo?.countryOfOrigin || (meta?.isBenkan ? 'Thailand' : it.country_of_origin),
         }
         return updated
       })
-      syncItemsToOrder(updatedList)
-      return updatedList
+      const expanded = expandMultiHeatStockItems(updatedList, masterStock, dbMtcs)
+      syncItemsToOrder(expanded)
+      return expanded
     })
   }
 
@@ -727,15 +741,19 @@ export const TechnicalSourcingPortal: React.FC = () => {
             updated.certificate_number = ''
           } else {
             const combined = `${updated.description || ''} ${updated.remarks || ''}`
-            // Auto-fill Certificate Number if empty
-            if (!updated.certificate_number) {
+            const stockInfo = resolveStockLotCertInfo(heatVal, masterStock, dbMtcs)
+            const curCert = String(updated.certificate_number || '').trim()
+            const hasSyntheticOrBlankCert = !curCert || /^MTC-.*\.pdf$/i.test(curCert) || /^MTC-[A-Z0-9\-_\/]+$/i.test(curCert)
+            if (stockInfo.certRef && hasSyntheticOrBlankCert) {
+              updated.certificate_number = stockInfo.certRef
+            } else if (!curCert) {
               const certMatch = combined.match(/\b(?:CERT|CERTIFICATE|MTC)\s*(?:NUMBER|NO|#)?\s*[:.-]?\s*([A-Za-z0-9_\-\.\/]+)/i)
               if (certMatch && certMatch[1] && !['NO', 'NUMBER', 'N/A', '-', ''].includes(certMatch[1].toUpperCase())) {
                 updated.certificate_number = certMatch[1].trim()
-              } else {
-                updated.certificate_number = `MTC-${heatVal}`
               }
             }
+            if (!updated.make && stockInfo.make) updated.make = stockInfo.make
+            if (!updated.country_of_origin && stockInfo.countryOfOrigin) updated.country_of_origin = stockInfo.countryOfOrigin
             // Auto-fill Location from description if present
             const locMatch = combined.match(/\b(?:LN|LOC|LOCATION)\s*[:.-]?\s*([A-Za-z0-9_\-]+)/i)
             if (locMatch && locMatch[1]) {
@@ -861,7 +879,8 @@ export const TechnicalSourcingPortal: React.FC = () => {
     return { appliedQty, isAppliedExact, remainingAvail }
   }
 
-  const ensureWorksheetOrderSynced = (): { orderId: string; idMap: Map<string, string> } | null => {
+  const ensureWorksheetOrderSynced = (overrideItems?: SourcingLineItem[]): { orderId: string; idMap: Map<string, string> } | null => {
+    const sourceItems = overrideItems || items
     const idMap = new Map<string, string>()
     const existing = selectedOrderId ? db.getOrders().find(o => o.id === selectedOrderId) : null
     if (existing) {
@@ -870,7 +889,7 @@ export const TechnicalSourcingPortal: React.FC = () => {
         customer_name: clientName || existing.customer_name,
         po_number: poNumber || existing.po_number,
         so_number: msgRef || existing.so_number,
-        items: items.map(it => ({
+        items: sourceItems.map(it => ({
           id: it.id,
           position: it.sl_no,
           client_po_item_no: it.client_po_item_no,
@@ -918,7 +937,7 @@ export const TechnicalSourcingPortal: React.FC = () => {
           reordered: it.reordered,
         }))
       })
-      items.forEach(it => idMap.set(it.id, it.id))
+      sourceItems.forEach(it => idMap.set(it.id, it.id))
       return { orderId: existing.id, idMap }
     }
 
@@ -928,7 +947,7 @@ export const TechnicalSourcingPortal: React.FC = () => {
       po_number: poNumber.trim() || 'PO-NEW',
       so_number: newSoNum,
       required_delivery_date: new Date(Date.now() + 14 * 86400000).toISOString().substring(0, 10),
-      items: items.map(it => ({
+      items: sourceItems.map(it => ({
         item_code: (it as any).item_code || `ITEM-${it.sl_no}`,
         item_description: it.description,
         heat_number: it.heat_number,
@@ -954,7 +973,7 @@ export const TechnicalSourcingPortal: React.FC = () => {
     setSelectedOrderId(created.order.id)
     db.setActiveOrderId(created.order.id)
     localStorage.setItem('msg_sourcing_active_so_id', created.order.id)
-    const mappedItems = items.map((it, idx) => {
+    const mappedItems = sourceItems.map((it, idx) => {
       const canonicalId = created.order!.items[idx]?.id || it.id
       idMap.set(it.id, canonicalId)
       return { ...it, id: canonicalId }
@@ -968,12 +987,34 @@ export const TechnicalSourcingPortal: React.FC = () => {
       alert('No stock items with a selected Heat Number are queued to apply.')
       return
     }
-    const synced = ensureWorksheetOrderSynced()
+
+    let workingItems = items
+    let effectiveTargets = targetRows
+    const needsMultiHeatExpand = targetRows.some(it => {
+      if (parseMultiHeatSpec(it.heat_number).length >= 2) return true
+      const q = extractQtyNumber(it.qty)
+      const avail = db.getAvailableStockQtyForHeat(it.heat_number)
+      return q > 1 && avail > 0 && avail < q
+    })
+
+    if (needsMultiHeatExpand) {
+      const targetIdSet = new Set(targetRows.map(t => t.id))
+      workingItems = expandMultiHeatStockItems(items, masterStock, dbMtcs)
+      setItems(workingItems)
+      effectiveTargets = workingItems.filter(it => {
+        if (!hasSelectedHeatNumber(it.heat_number)) return false
+        if (targetIdSet.has(it.id)) return true
+        const baseId = it.id.replace(/-MH-\d+$/, '')
+        return targetIdSet.has(baseId)
+      })
+    }
+
+    const synced = ensureWorksheetOrderSynced(workingItems)
     if (!synced) return
 
     const batchRes = db.applyWorksheetStockBatch(
       synced.orderId,
-      targetRows.map(it => ({
+      effectiveTargets.map(it => ({
         lineId: synced.idMap.get(it.id) || it.id,
         heatNumber: it.heat_number,
         qty: extractQtyNumber(it.qty)
@@ -1228,7 +1269,7 @@ export const TechnicalSourcingPortal: React.FC = () => {
       const numQ = extractQtyNumber(it.qty)
       return {
         ...it,
-        make,
+        make: make || (it.heat_number ? resolveStockLotCertInfo(it.heat_number, masterStock, dbMtcs).make : ''),
         country_of_origin: coo,
         hs_code: hs,
         unit_weight_kg: unitWt,
@@ -1237,8 +1278,10 @@ export const TechnicalSourcingPortal: React.FC = () => {
         is_machined: isMach,
       }
     })
-    setItems(updated)
-    setStatusNotice('Auto-detected missing specifications while preserving all your custom Makes and Origins!')
+    const expanded = expandMultiHeatStockItems(updated, masterStock, dbMtcs, { autoAssignBlankStockHeats: true })
+    setItems(expanded)
+    syncItemsToOrder(expanded)
+    setStatusNotice('Auto-detected missing specifications and multi-heat stock allocations!')
   }
 
   // Grand Totals

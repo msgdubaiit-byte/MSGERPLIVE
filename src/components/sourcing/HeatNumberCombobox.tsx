@@ -13,7 +13,7 @@ interface HeatNumberComboboxProps {
   description?: string
   itemCode?: string
   extraLots?: ExtraLotOptionInput[]
-  onChange: (heatNumber: string, meta?: { fileName?: string; isBenkan?: boolean; make?: string; countryOfOrigin?: string; stockQty?: number; yom?: number }) => void
+  onChange: (heatNumber: string, meta?: { fileName?: string; certificateNumber?: string; isBenkan?: boolean; make?: string; countryOfOrigin?: string; stockQty?: number; yom?: number }) => void
   placeholder?: string
   className?: string
   disabled?: boolean
@@ -132,6 +132,7 @@ export const HeatNumberCombobox: React.FC<HeatNumberComboboxProps> = ({
   const handleSelectOption = (opt: VaultHeatOption) => {
     onChange(opt.heatNumber, {
       fileName: opt.fileName,
+      certificateNumber: opt.certificateNumber || opt.fileName,
       isBenkan: opt.isBenkan,
       make: opt.make,
       countryOfOrigin: opt.countryOfOrigin,
@@ -147,6 +148,7 @@ export const HeatNumberCombobox: React.FC<HeatNumberComboboxProps> = ({
     if (matched) {
       onChange(newVal, {
         fileName: matched.fileName,
+        certificateNumber: matched.certificateNumber || matched.fileName,
         isBenkan: matched.isBenkan,
         make: matched.make,
         countryOfOrigin: matched.countryOfOrigin,
@@ -178,7 +180,7 @@ export const HeatNumberCombobox: React.FC<HeatNumberComboboxProps> = ({
 
     return (
       <button
-        key={`${opt.heatNumber}|${opt.fileName}`}
+        key={`${opt.heatNumber}|${opt.certificateNumber || opt.fileName || opt.label}`}
         type="button"
         onClick={() => handleSelectOption(opt)}
         className={`w-full text-left px-2 py-1.5 rounded-lg ${hoverCls} transition-colors flex items-center justify-between group ${selectedCls}`}
@@ -211,9 +213,9 @@ export const HeatNumberCombobox: React.FC<HeatNumberComboboxProps> = ({
               </span>
             )}
           </div>
-          <div className="text-[10px] text-slate-500 truncate mt-0.5" title={opt.fileName || opt.label}>
+          <div className="text-[10px] text-slate-500 truncate mt-0.5" title={opt.certificateNumber || opt.fileName || opt.label}>
             {opt.make ? `${opt.make} · ` : ''}
-            {opt.fileName ? opt.fileName.replace(/\.pdf$/i, '') : opt.label}
+            {opt.certificateNumber ? `Cert: ${opt.certificateNumber.replace(/\.pdf$/i, '')}` : (opt.fileName ? opt.fileName.replace(/\.pdf$/i, '') : opt.label)}
           </div>
         </div>
         {value === opt.heatNumber && <Check className={`h-3.5 w-3.5 ${checkCls} shrink-0`} />}

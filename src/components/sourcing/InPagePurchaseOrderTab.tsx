@@ -45,6 +45,7 @@ import {
   isItemAvailableInStock,
   isLocalPurchaseItem,
   getRemainingPurchaseQty,
+  isMeaningfulItem,
   buildLCodeOptions,
   resolveItemLCode,
   getDefaultPOPrefix,
@@ -88,6 +89,7 @@ interface POItemRow {
   item_code?: string
   description: string
   totalQty: number
+  pendingQty: number
   groupTotalQty: number
   uom: string
   poQty: number
@@ -256,6 +258,7 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
         item_code: it.item_code,
         description: it.description,
         totalQty: qNum,
+        pendingQty,
         groupTotalQty,
         uom: it.uom || 'PCS',
         poQty: draft?.poQty !== undefined ? Math.min(pendingQty, Math.max(0, draft.poQty)) : pendingQty,
@@ -596,7 +599,7 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
       const rowState = grp.items.find(i => i.id === orig.id)!
       const activeSupp = grp.supplierName
       const activePO = grp.poNumber.trim()
-      const pendingQty = rowState.totalQty
+      const pendingQty = rowState.pendingQty ?? rowState.totalQty
       const poQty = Math.min(pendingQty, Math.max(1, rowState.poQty || pendingQty))
       const suppUnitPrice = Number(rowState.unitPrice || 0)
       const linePurchaseTotal = Math.round(poQty * suppUnitPrice * 100) / 100
@@ -645,7 +648,7 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
           po_created: true,
           ...poMetadata,
           remarks: remarks ? `${remarks}; Local PO: ${activePO} (${lCode})` : `Local PO: ${activePO} (${lCode})`,
-          is_machined: true,
+          is_machined: Boolean(orig.is_machined || isMeaningfulItem({ description: orig.description, remarks: orig.remarks })),
         })
         appliedCount++
       } else {
@@ -700,7 +703,7 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
           po_created: true,
           ...poMetadata,
           remarks: remarks ? `${remarks}; Local PO: ${activePO} (${lCode})` : `Local PO: ${activePO} (${lCode})`,
-          is_machined: true,
+          is_machined: Boolean(orig.is_machined || isMeaningfulItem({ description: orig.description, remarks: orig.remarks })),
         })
 
         splitCount++
@@ -1033,7 +1036,7 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
           total_net_weight_kg: 0,
           total_gross_weight_kg: 0,
           package_no: `PKG # 01`,
-          is_machined: true,
+          is_machined: Boolean((it as any).is_machined || isMeaningfulItem({ description: it.description, remarks: it.remarks })),
         }))
 
         const exportData: SourcingWorksheetData = {
@@ -2550,13 +2553,13 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
                         <input
                           type="number"
                           min="1"
-                          max={r.totalQty}
+                          max={r.pendingQty}
                           aria-label={`PO Qty for item ${rowItemLabel}`}
                           value={r.poQty === 0 ? '' : r.poQty}
                           disabled={!r.included}
                           onChange={e => {
                             const raw = e.target.value
-                            const nextVal = raw === '' ? 0 : Math.min(r.totalQty, Math.max(0, Number(raw)))
+                            const nextVal = raw === '' ? 0 : Math.min(r.pendingQty, Math.max(0, Number(raw)))
                             handleUpdateItem(r.id, 'poQty', nextVal)
                           }}
                           onBlur={() => {
@@ -2565,11 +2568,11 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
                           className="w-16 border border-amber-300 rounded px-1.5 py-1 text-center font-bold text-xs bg-white text-slate-900"
                         />
                         <span className="text-[10px] text-slate-500 font-mono">{r.uom}</span>
-                        {r.included && r.poQty >= 1 && r.poQty < r.totalQty && (
+                        {r.included && r.poQty >= 1 && r.poQty < r.pendingQty && (
                           <button
                             type="button"
                             onClick={() => handleSplitPendingRow(r.id)}
-                            title={`Split into ${formatQtyValue(r.poQty)} OF ${formatQtyValue(r.groupTotalQty)} and Balance ${formatQtyValue(Math.round((r.totalQty - r.poQty) * 100) / 100)} OF ${formatQtyValue(r.groupTotalQty)}`}
+                            title={`Split into ${formatQtyValue(r.poQty)} OF ${formatQtyValue(r.groupTotalQty)} and Balance ${formatQtyValue(Math.round((r.pendingQty - r.poQty) * 100) / 100)} OF ${formatQtyValue(r.groupTotalQty)}`}
                             className="px-1.5 py-1 rounded bg-amber-100 hover:bg-amber-200 text-amber-900 border border-amber-300 text-[10px] font-bold flex items-center gap-0.5 cursor-pointer shrink-0"
                           >
                             <Split className="h-3 w-3" />
@@ -2577,8 +2580,8 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
                           </button>
                         )}
                       </div>
-                      {r.poQty >= 1 && r.poQty < r.totalQty && (() => {
-                        const balQty = Math.round((r.totalQty - r.poQty) * 100) / 100
+                      {r.poQty >= 1 && r.poQty < r.pendingQty && (() => {
+                        const balQty = Math.round((r.pendingQty - r.poQty) * 100) / 100
                         const totFmt = formatQtyValue(r.groupTotalQty)
                         return (
                           <div className="mt-1 space-y-0.5 text-[10px] font-mono leading-tight">
@@ -2757,6 +2760,13 @@ export const InPagePurchaseOrderTab: React.FC<InPagePurchaseOrderTabProps> = ({
             <span className="text-sm font-semibold text-slate-800 tabular-nums">
               Total Purchase Order: <span className="text-slate-900 font-mono">{currency} {totalPOAmount.toLocaleString(undefined, { minimumFractionDigits: 2 })}</span>
             </span>
+            <button
+              type="button"
+              onClick={onBack}
+              className="bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 font-semibold text-xs px-4 py-2 rounded-md shadow-xs transition-colors cursor-pointer"
+            >
+              Cancel
+            </button>
             <button
               type="button"
               onClick={() => setIsCreatePOModalOpen(true)}

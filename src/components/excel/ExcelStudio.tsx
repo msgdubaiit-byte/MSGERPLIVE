@@ -66,24 +66,30 @@ export const ExcelStudio: React.FC<ExcelStudioProps> = ({ onPreviewMTC }) => {
     return rows.map(r => {
       const candidateMTCs = matchCertificatesForHeat(r.heat_number, r.item_code)
       let mtcMatchStatus: 'auto_matched' | 'multiple_found' | 'missing' = 'missing'
-      let selectedMtcRef = r.selected_mtc_ref || ''
+      let selectedMtcRef = r.selected_mtc_ref || r.certificate_number || ''
       let selectedMtcId = r.selected_mtc_id || ''
 
       if (candidateMTCs.length === 1) {
         mtcMatchStatus = 'auto_matched'
-        selectedMtcRef = candidateMTCs[0].certificate_reference
+        selectedMtcRef = candidateMTCs[0].certificate_reference || r.certificate_number || ''
         selectedMtcId = candidateMTCs[0].id
       } else if (candidateMTCs.length > 1) {
         mtcMatchStatus = 'multiple_found'
-        // If previously selected a valid candidate, retain it
-        if (selectedMtcRef && candidateMTCs.some((c: any) => String(c?.certificate_reference || '').trim().toUpperCase() === String(selectedMtcRef || '').trim().toUpperCase())) {
+        // If previously selected a valid candidate, retain it; otherwise keep Excel certificate reference if present
+        const matched = selectedMtcRef
+          ? candidateMTCs.find((c: any) => String(c?.certificate_reference || '').trim().toUpperCase() === String(selectedMtcRef || '').trim().toUpperCase())
+          : null
+        if (matched) {
           mtcMatchStatus = 'auto_matched'
+          selectedMtcRef = matched.certificate_reference
+          selectedMtcId = matched.id
         } else {
-          selectedMtcRef = ''
+          selectedMtcRef = r.certificate_number || ''
           selectedMtcId = ''
         }
       } else {
         mtcMatchStatus = 'missing'
+        selectedMtcRef = r.certificate_number || ''
       }
 
       return {

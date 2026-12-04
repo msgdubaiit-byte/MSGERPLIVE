@@ -381,7 +381,7 @@ class DBService {
         mtc_status: mtc ? (mtc.stamped_file_path ? 'Stamped & Verified' : mtc.verification_status) : 'Missing MTC',
         mtc_pages: mtc?.pages || 0,
         mtc_id: mtc?.id,
-        certificate_number: mtc?.certificate_reference || (lot as any).certificate_number || ''
+        certificate_number: (lot as any).certificate_number || lot.mtc_ref || mtc?.certificate_reference || ''
       }
     })
   }
@@ -485,9 +485,11 @@ class DBService {
     orderItem.line_status = orderItem.allocated_qty >= orderItem.required_qty ? 'Allocated' : 'Pending'
     if (allocatedLots.length > 0) {
       orderItem.heat_number = allocatedLots.map(a => a.heat_number).join(', ')
-      const firstHeat = allocatedLots[0].heat_number
-      const mtc = this.mtcs.find(m => m.heat_number.toUpperCase() === firstHeat.toUpperCase())
-      orderItem.certificate_number = mtc?.certificate_reference || `MTC-${firstHeat}.pdf`
+      const firstAlloc = allocatedLots[0]
+      const firstHeat = firstAlloc.heat_number
+      const firstLotRecord = this.lots.find(l => l.id === firstAlloc.lot_id)
+      const mtc = this.mtcs.find(m => m.stock_lot_id === firstAlloc.lot_id || m.heat_number.toUpperCase() === firstHeat.toUpperCase())
+      orderItem.certificate_number = (firstLotRecord as any)?.certificate_number || firstLotRecord?.mtc_ref || mtc?.certificate_reference || `MTC-${firstHeat}.pdf`
     }
 
     // Update order status if all items allocated
@@ -588,7 +590,7 @@ class DBService {
     orderItem.line_status = orderItem.allocated_qty >= orderItem.required_qty ? 'Allocated' : 'Pending'
     orderItem.heat_number = lot.heat_number
     const mtc = this.mtcs.find(m => m.stock_lot_id === lot.id || m.heat_number.toUpperCase() === lot.heat_number.toUpperCase())
-    orderItem.certificate_number = mtc?.certificate_reference || `MTC-${lot.heat_number}.pdf`
+    orderItem.certificate_number = (lot as any).certificate_number || lot.mtc_ref || mtc?.certificate_reference || `MTC-${lot.heat_number}.pdf`
 
     const allAllocated = order.items.every(i => (i.allocated_qty || 0) >= i.required_qty && i.required_qty > 0)
     if (allAllocated) {
@@ -2031,7 +2033,7 @@ class DBService {
         supplier_name: row.supplier || (purchaseType === 'local_purchase' ? 'Local UAE Supplier' : 'International Mill'),
         warehouse_location: row.location || 'LN-EB1',
         l_code: row.l_code ? String(row.l_code).trim() : undefined,
-        mtc_ref: row.selected_mtc_ref || undefined,
+        mtc_ref: row.certificate_number || row.selected_mtc_ref || undefined,
         userEmail
       })
 

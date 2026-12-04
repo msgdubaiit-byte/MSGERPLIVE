@@ -421,6 +421,7 @@ function detectMakeAndOrigin(
 export interface VaultHeatOption {
   heatNumber: string
   fileName: string
+  certificateNumber?: string
   label: string
   isBenkan: boolean
   matched?: boolean
@@ -489,62 +490,87 @@ export async function getAllVaultHeatOptions(
   }
 
   const findManifestCertForHeat = (heat: string) => {
-    const heatUpper = heat.toUpperCase()
+    const heatUpper = heat.toUpperCase().trim()
     const cleanHeat = heatUpper.replace(/[^A-Z0-9]/g, '')
+    const escapedHeat = heatUpper.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const exactBoundaryRegex = new RegExp(`(?:^|[^A-Z0-9])${escapedHeat}(?=\\.[^.]+$|[^A-Z0-9-]|$)`, 'i')
     const candidates = manifest.filter(m => {
+      if (exactBoundaryRegex.test(m.fileName || '')) return true
       const mHeat = (m.heatNumber || '').trim().toUpperCase()
       if (mHeat === heatUpper) return true
       if (cleanHeat.length >= 4 && mHeat.replace(/[^A-Z0-9]/g, '') === cleanHeat) return true
       return false
     })
     if (candidates.length === 0) return undefined
+    const exactFileMatches = candidates.filter(m => exactBoundaryRegex.test(m.fileName || ''))
+    const pool = exactFileMatches.length > 0 ? exactFileMatches : candidates
     if (itemSpecQuery) {
-      const specMatch = candidates.find(m => areItemSpecsCompatible(itemSpecQuery, m.fileName))
+      const specMatch = pool.find(m => areItemSpecsCompatible(itemSpecQuery, m.fileName))
       if (specMatch) return specMatch
     }
     if (itemSize) {
-      const sizeMatch = candidates.find(m => extractNormalizedSize(m.fileName) === itemSize)
+      const sizeMatch = pool.find(m => extractNormalizedSize(m.fileName) === itemSize)
       if (sizeMatch) return sizeMatch
     }
-    return candidates[0]
+    return pool[0]
   }
 
-  // 1. Add all heat numbers mapped in Excel / Master Stock against this specific item first
+  // 1. Add all heat numbers mapped in Excel / Master Stock against this specific item first (deduplicated per heat)
+  const excelOptionIndexByHeat = new Map<string, number>()
+
   for (const lot of matchingLots) {
     const rawHeat = (lot.heat_number || '').trim()
     if (!rawHeat) continue
 
+    const heatKey = rawHeat.toUpperCase()
     const manifestCert = findManifestCertForHeat(rawHeat)
-    const matchingMtc = mtcs?.find(x => (x.heat_number || '').trim().toUpperCase() === rawHeat.toUpperCase())
-    const fileName = lot.mtc_ref || lot.certificate_number || matchingMtc?.certificate_reference || manifestCert?.fileName || ''
-    const dedupeKey = `${rawHeat.toUpperCase()}|${fileName.toLowerCase()}`
-    if (seenKeys.has(dedupeKey)) continue
-    seenKeys.add(dedupeKey)
+    const matchingMtc = mtcs?.find(x => (x.heat_number || '').trim().toUpperCase() === heatKey)
+    const excelCertRef = (lot.certificate_number || lot.mtc_ref || matchingMtc?.certificate_reference || '').trim()
+    const fileName = manifestCert?.fileName || excelCertRef
+    const lotQty = Math.max(0, Number(lot.available_qty ?? lot.physical_qty ?? lot.received_qty ?? 0))
+
+    const existingIdx = excelOptionIndexByHeat.get(heatKey)
+    if (existingIdx !== undefined) {
+      const existing = options[existingIdx]
+      existing.stockQty = (existing.stockQty ?? 0) + lotQty
+      if (!existing.certificateNumber && excelCertRef) {
+        existing.certificateNumber = excelCertRef
+      }
+      if (!existing.fileName && fileName) {
+        existing.fileName = fileName
+      }
+      continue
+    }
+
+    const certNumber = excelCertRef || manifestCert?.fileName || ''
+    seenKeys.add(`${heatKey}|${fileName.toLowerCase()}`)
+    seenKeys.add(`${heatKey}|excel`)
 
     const lotSize = (lot.size && extractNormalizedSize(lot.size)) || extractNormalizedSize(lot.item_description) || itemSize || undefined
-    const stockQty = lot.available_qty ?? lot.physical_qty ?? lot.received_qty
     const certQty = manifestCert ? extractCertQtyFromFilename(manifestCert.fileName) : undefined
     const yom =
       (lot.yom && lot.yom > 0 ? lot.yom : undefined) ??
       (matchingMtc?.yom && matchingMtc.yom > 0 ? matchingMtc.yom : undefined) ??
       (manifestCert ? extractYomFromFilename(manifestCert.fileName) : undefined)
     const { make, countryOfOrigin, isBenkan } = detectMakeAndOrigin(
-      `${fileName} ${lot.item_description || ''}`,
+      `${certNumber} ${fileName} ${lot.item_description || ''}`,
       rawHeat,
       lot.supplier_name || matchingMtc?.supplier_name,
       lot.make
     )
 
+    excelOptionIndexByHeat.set(heatKey, options.length)
     options.push({
       heatNumber: rawHeat,
       fileName,
+      certificateNumber: certNumber,
       label: `${rawHeat} — ${lot.item_description || lot.item_code || lot.lot_no || 'Excel Stock'}`,
       isBenkan,
       matched: true,
       excelMatched: true,
       size: lotSize,
       sizeMatched: true,
-      stockQty,
+      stockQty: lotQty,
       certQty,
       yom,
       make,
@@ -552,11 +578,32 @@ export async function getAllVaultHeatOptions(
     })
   }
 
-  // 2. Include vault manifest certificates (flagged strictly with spec/size compatibility for optional fallback browsing)
+  // 2. Include vault manifest certificates (enriching existing Excel entries without duplicating heats)
   for (const m of manifest) {
-    const rawHeat = (m.heatNumber || '').trim()
+    let rawHeat = (m.heatNumber || '').trim()
     if (!rawHeat) continue
-    const dedupeKey = `${rawHeat.toUpperCase()}|${m.fileName.toLowerCase()}`
+    // Disambiguate files like "T WPL6 6 x 3 XS-65N11M052-1.pdf" when manifest heatNumber truncated the -1 suffix
+    const suffixedHeatMatch = (m.fileName || '').match(new RegExp(`(${rawHeat.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}-\\d+)(?=\\.[^.]+$|[^A-Z0-9-])`, 'i'))
+    if (suffixedHeatMatch) {
+      rawHeat = suffixedHeatMatch[1]
+    }
+    const heatKey = rawHeat.toUpperCase()
+
+    const existingExcelIdx = excelOptionIndexByHeat.get(heatKey)
+    if (existingExcelIdx !== undefined) {
+      const existing = options[existingExcelIdx]
+      if (!existing.fileName || (!existing.fileName.toLowerCase().endsWith('.pdf') && m.fileName.toLowerCase().endsWith('.pdf'))) {
+        existing.fileName = m.fileName
+      }
+      if (!existing.certificateNumber) {
+        existing.certificateNumber = m.fileName
+      }
+      if (existing.certQty === undefined) existing.certQty = extractCertQtyFromFilename(m.fileName)
+      if (existing.yom === undefined) existing.yom = extractYomFromFilename(m.fileName)
+      continue
+    }
+
+    const dedupeKey = `${heatKey}|${m.fileName.toLowerCase()}`
     if (seenKeys.has(dedupeKey)) continue
     seenKeys.add(dedupeKey)
 
@@ -565,7 +612,10 @@ export async function getAllVaultHeatOptions(
     const sizeMatched = Boolean(itemSize && fileSize && fileSize === itemSize && (!itemDescription || specCompatible))
 
     const matchingLot = findMatchingExcelLot(rawHeat)
-    const matchingMtc = mtcs?.find(x => (x.heat_number || '').trim().toUpperCase() === rawHeat.toUpperCase())
+    if (matchingLot && seenKeys.has(`${heatKey}|manifest-lot`)) continue
+    if (matchingLot) seenKeys.add(`${heatKey}|manifest-lot`)
+
+    const matchingMtc = mtcs?.find(x => (x.heat_number || '').trim().toUpperCase() === heatKey)
     const stockQty = matchingLot
       ? (matchingLot.available_qty ?? matchingLot.physical_qty ?? matchingLot.received_qty)
       : undefined
@@ -582,12 +632,14 @@ export async function getAllVaultHeatOptions(
       matchingLot?.make
     )
 
+    const certificateNumber = (matchingLot?.certificate_number || matchingLot?.mtc_ref || matchingMtc?.certificate_reference || m.fileName || '').trim()
     const shortFile = m.fileName.replace(/\.pdf$/i, '').replace(/^[0-9]+-/, '')
     const displayLabel = `${rawHeat} — ${shortFile.length > 38 ? shortFile.substring(0, 35) + '...' : shortFile}${isBenkan ? ' [Benkan]' : ''}`
 
     options.push({
       heatNumber: rawHeat,
       fileName: m.fileName,
+      certificateNumber,
       label: displayLabel,
       isBenkan,
       matched: Boolean(matchingLot || specCompatible),
@@ -606,12 +658,12 @@ export async function getAllVaultHeatOptions(
   options.sort((a, b) => {
     if (a.excelMatched && !b.excelMatched) return -1
     if (!a.excelMatched && b.excelMatched) return 1
-    if (a.sizeMatched && !b.sizeMatched) return -1
-    if (!a.sizeMatched && b.sizeMatched) return 1
     const aHasStock = (a.stockQty ?? 0) > 0
     const bHasStock = (b.stockQty ?? 0) > 0
     if (aHasStock && !bHasStock) return -1
     if (!aHasStock && bHasStock) return 1
+    if (a.sizeMatched && !b.sizeMatched) return -1
+    if (!a.sizeMatched && b.sizeMatched) return 1
     if (a.matched && !b.matched) return -1
     if (!a.matched && b.matched) return 1
     if (a.isBenkan && !b.isBenkan) return -1

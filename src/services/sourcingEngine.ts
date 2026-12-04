@@ -182,6 +182,11 @@ export interface MasterStockCheckLot {
   physical_qty?: number
   purchase_type?: string
   l_code?: string
+  certificate_number?: string
+  mtc_ref?: string
+  make?: string
+  country_of_origin?: string
+  supplier_name?: string
 }
 
 export interface OrderAllocationCheck {
@@ -195,6 +200,258 @@ export function isExplicitStockItemCode(itemCode?: string | null): boolean {
   const code = String(itemCode || '').trim().toUpperCase()
   if (!code) return false
   return /(?:^|[-_])STOCK$/i.test(code) || code.includes('-STOCK') || code.includes('_STOCK')
+}
+
+export function parseMultiHeatSpec(rawHeat?: string | null): Array<{ heat: string; qty: number }> {
+  const str = String(rawHeat || '').trim()
+  if (!str) return []
+  const matches = Array.from(str.matchAll(/([A-Za-z0-9][A-Za-z0-9\-_]{2,})\s*\(\s*(\d+(?:\.\d+)?)\s*\)/g))
+  if (matches.length < 2) return []
+  return matches
+    .map(m => ({ heat: m[1].trim(), qty: parseFloat(m[2]) || 0 }))
+    .filter(s => s.heat && s.qty > 0)
+}
+
+export function resolveStockLotCertInfo(
+  heatNumber: string,
+  masterStock: MasterStockCheckLot[] = [],
+  dbMtcs: Array<{ heat_number?: string; certificate_reference?: string; supplier_name?: string }> = []
+): { certRef: string; availQty: number; make: string; countryOfOrigin: string } {
+  const key = (heatNumber || '').trim().toUpperCase()
+  if (!key) return { certRef: '', availQty: 0, make: '', countryOfOrigin: '' }
+  const matchingLots = masterStock.filter(l => (l.heat_number || '').trim().toUpperCase() === key)
+  const preferredLot =
+    matchingLots.find(l => (l.available_qty ?? 0) > 0 && Boolean(l.certificate_number || l.mtc_ref)) ||
+    matchingLots.find(l => (l.available_qty ?? 0) > 0) ||
+    matchingLots.find(l => Boolean(l.certificate_number || l.mtc_ref)) ||
+    matchingLots[0]
+  const matchingMtc = dbMtcs.find(m => (m.heat_number || '').trim().toUpperCase() === key)
+  const certRef = String(
+    preferredLot?.certificate_number || preferredLot?.mtc_ref || matchingMtc?.certificate_reference || ''
+  ).trim()
+  const availQty = matchingLots.reduce((sum, l) => sum + Math.max(0, Number(l.available_qty ?? 0)), 0)
+  const make = String(preferredLot?.make || preferredLot?.supplier_name || matchingMtc?.supplier_name || '').trim()
+  const countryOfOrigin = String(preferredLot?.country_of_origin || '').trim()
+  return { certRef, availQty, make, countryOfOrigin }
+}
+
+const isSyntheticCertRef = (cert?: string | null): boolean => {
+  const trimmed = String(cert || '').trim()
+  return !trimmed || /^MTC-.*\.pdf$/i.test(trimmed) || /^MTC-[A-Z0-9\-_\/]+$/i.test(trimmed)
+}
+
+const getHeatFamilyRoot = (heat: string): string => heat.trim().toUpperCase().replace(/-\d+$/, '')
+
+export function expandMultiHeatStockItems(
+  inputItems: SourcingLineItem[],
+  masterStock: MasterStockCheckLot[] = [],
+  dbMtcs: Array<{ heat_number?: string; certificate_reference?: string; supplier_name?: string }> = [],
+  options: { autoAssignBlankStockHeats?: boolean } = {}
+): SourcingLineItem[] {
+  const regularLots = masterStock.filter(
+    l => l.purchase_type !== 'local_purchase' && Number(l.available_qty ?? 0) > 0 && Boolean((l.heat_number || '').trim())
+  )
+
+  const remainingByHeat = new Map<string, number>()
+  const lotsByHeat = new Map<string, MasterStockCheckLot>()
+  for (const lot of regularLots) {
+    const hKey = (lot.heat_number || '').trim().toUpperCase()
+    remainingByHeat.set(hKey, (remainingByHeat.get(hKey) ?? 0) + Math.max(0, Number(lot.available_qty ?? 0)))
+    if (!lotsByHeat.has(hKey) || (!lotsByHeat.get(hKey)?.certificate_number && !lotsByHeat.get(hKey)?.mtc_ref)) {
+      lotsByHeat.set(hKey, lot)
+    }
+  }
+
+  const getLotMatchesForItem = (it: SourcingLineItem, primaryHeatKey?: string) => {
+    const itCode = (it.item_code || '').trim().toUpperCase()
+    const hasRealCode = Boolean(itCode && !itCode.startsWith('ITEM-') && itCode !== 'GENERIC-ITEM')
+    const itDesc = (it.description || '').trim()
+    const itSize = extractNormalizedSize(itDesc)
+    const primaryRoot = primaryHeatKey ? getHeatFamilyRoot(primaryHeatKey) : ''
+
+    const scored: Array<{ heatKey: string; lot: MasterStockCheckLot; score: number }> = []
+    for (const [hKey, lot] of lotsByHeat.entries()) {
+      if ((remainingByHeat.get(hKey) ?? 0) <= 0) continue
+      if (primaryHeatKey && hKey === primaryHeatKey) continue
+
+      const lotCode = (lot.item_code || '').trim().toUpperCase()
+      const lotDesc = (lot.item_description || '').trim()
+      const lotSize = extractNormalizedSize(lotDesc)
+      const sameRoot = Boolean(primaryRoot && getHeatFamilyRoot(hKey) === primaryRoot && (!itSize || !lotSize || itSize === lotSize))
+      const sameCode = Boolean(hasRealCode && lotCode && lotCode === itCode)
+      const specCompat = Boolean(itDesc && lotDesc && areItemSpecsCompatible(itDesc, `${lotCode} ${lotDesc}`))
+
+      if (sameRoot || sameCode || specCompat) {
+        const score = (sameRoot ? 100 : 0) + (sameCode ? 50 : 0) + (specCompat ? 10 : 0)
+        scored.push({ heatKey: hKey, lot, score })
+      }
+    }
+    return scored.sort((a, b) => b.score - a.score)
+  }
+
+  const out: SourcingLineItem[] = []
+  let seqCounter = 0
+
+  for (const it of inputItems) {
+    const info = it.heat_number ? resolveStockLotCertInfo(it.heat_number, masterStock, dbMtcs) : null
+    const baseItem: SourcingLineItem = {
+      ...it,
+      ...(info && info.certRef && isSyntheticCertRef(it.certificate_number) ? { certificate_number: info.certRef } : {}),
+      ...(!it.make && info?.make ? { make: info.make } : {}),
+      ...(!it.country_of_origin && info?.countryOfOrigin ? { country_of_origin: info.countryOfOrigin } : {}),
+    }
+
+    const isLocalRow =
+      baseItem.is_local === true ||
+      baseItem.purchase_type === 'local_purchase' ||
+      Boolean((baseItem.l_code || '').trim()) ||
+      isLocalPurchaseProductCode(baseItem.item_code) ||
+      (baseItem.supplier_name || '').trim().toUpperCase() === 'LOCAL'
+
+    const qtyNeeded = extractQtyNumber(baseItem.qty)
+    if (isLocalRow || baseItem.po_created || baseItem.is_rejected || qtyNeeded <= 0) {
+      out.push(baseItem)
+      continue
+    }
+
+    const makeSliceRow = (sliceIdx: number, sliceQty: number, totalQty: number, heat: string): SourcingLineItem => {
+      const hKey = heat.trim().toUpperCase()
+      const lotInfo = hKey ? resolveStockLotCertInfo(heat, masterStock, dbMtcs) : { certRef: '', availQty: 0, make: '', countryOfOrigin: '' }
+      const unitP = Number(baseItem.unit_price || 0)
+      const unitWt = Number(baseItem.unit_weight_kg || 0)
+      const netWt = Math.round(sliceQty * unitWt * 100) / 100
+      const qFmt = formatQtyValue(sliceQty)
+      const totFmt = formatQtyValue(totalQty)
+      const groupKey = baseItem.group_id || `grp-${baseItem.client_po_item_no || baseItem.sl_no || seqCounter}`
+      seqCounter += 1
+
+      return {
+        ...baseItem,
+        id: sliceIdx === 0 ? baseItem.id : `${baseItem.id}-MH-${seqCounter}`,
+        qty: `${qFmt} OF ${totFmt}`,
+        split_qty: `${qFmt} OF ${totFmt}`,
+        total_qty: totalQty,
+        group_id: groupKey,
+        heat_number: heat,
+        certificate_number: lotInfo.certRef || (hKey === (baseItem.heat_number || '').trim().toUpperCase() ? baseItem.certificate_number : '') || '',
+        make: baseItem.make || lotInfo.make || '',
+        country_of_origin: baseItem.country_of_origin || lotInfo.countryOfOrigin || '',
+        total_price: Math.round(sliceQty * unitP * 100) / 100,
+        total_net_weight_kg: netWt,
+        total_gross_weight_kg: Math.round(netWt * 1.15 * 100) / 100,
+      }
+    }
+
+    const parsedMulti = parseMultiHeatSpec(baseItem.heat_number)
+    if (parsedMulti.length >= 2) {
+      let remaining = qtyNeeded
+      const slices: Array<{ heat: string; qty: number }> = []
+      const hasAnyStock = parsedMulti.some(s => (remainingByHeat.get(s.heat.toUpperCase()) ?? 0) > 0)
+
+      if (hasAnyStock) {
+        for (const s of parsedMulti) {
+          if (remaining <= 0) break
+          const hKey = s.heat.toUpperCase()
+          const avail = remainingByHeat.get(hKey) ?? 0
+          if (avail <= 0) continue
+          const take = Math.min(remaining, avail)
+          remainingByHeat.set(hKey, Math.round((avail - take) * 100) / 100)
+          slices.push({ heat: s.heat, qty: take })
+          remaining = Math.round((remaining - take) * 100) / 100
+        }
+        if (remaining > 0) {
+          slices.push({ heat: '', qty: remaining })
+        }
+      } else {
+        for (const s of parsedMulti) {
+          slices.push(s)
+        }
+      }
+
+      if (slices.length >= 2) {
+        slices.forEach((s, idx) => out.push(makeSliceRow(idx, s.qty, qtyNeeded, s.heat)))
+        continue
+      }
+    }
+
+    const rawHeat = (baseItem.heat_number || '').trim()
+    const heatKey = rawHeat.toUpperCase()
+    if (heatKey) {
+      const primaryAvail = remainingByHeat.get(heatKey) ?? 0
+      if (qtyNeeded > 1 && primaryAvail > 0 && primaryAvail < qtyNeeded) {
+        const siblings = getLotMatchesForItem(baseItem, heatKey)
+        if (siblings.length > 0) {
+          const slices: Array<{ heat: string; qty: number }> = [{ heat: rawHeat, qty: primaryAvail }]
+          remainingByHeat.set(heatKey, 0)
+          let remaining = Math.round((qtyNeeded - primaryAvail) * 100) / 100
+
+          for (const sib of siblings) {
+            if (remaining <= 0) break
+            const sibAvail = remainingByHeat.get(sib.heatKey) ?? 0
+            if (sibAvail <= 0) continue
+            const take = Math.min(remaining, sibAvail)
+            remainingByHeat.set(sib.heatKey, Math.round((sibAvail - take) * 100) / 100)
+            slices.push({ heat: sib.lot.heat_number || sib.heatKey, qty: take })
+            remaining = Math.round((remaining - take) * 100) / 100
+          }
+
+          if (slices.length >= 2) {
+            if (remaining > 0) {
+              slices.push({ heat: '', qty: remaining })
+            }
+            slices.forEach((s, idx) => out.push(makeSliceRow(idx, s.qty, qtyNeeded, s.heat)))
+            continue
+          }
+          remainingByHeat.set(heatKey, primaryAvail)
+        }
+      } else if (primaryAvail > 0) {
+        const take = Math.min(qtyNeeded, primaryAvail)
+        remainingByHeat.set(heatKey, Math.round((primaryAvail - take) * 100) / 100)
+      }
+      out.push(baseItem)
+      continue
+    }
+
+    if (options.autoAssignBlankStockHeats && (isExplicitStockItemCode(baseItem.item_code) || (baseItem.supplier_name || '').trim().toUpperCase() === 'STOCK')) {
+      const candidates = getLotMatchesForItem(baseItem)
+      if (candidates.length > 0) {
+        let remaining = qtyNeeded
+        const slices: Array<{ heat: string; qty: number }> = []
+        for (const cand of candidates) {
+          if (remaining <= 0) break
+          const candAvail = remainingByHeat.get(cand.heatKey) ?? 0
+          if (candAvail <= 0) continue
+          const take = Math.min(remaining, candAvail)
+          remainingByHeat.set(cand.heatKey, Math.round((candAvail - take) * 100) / 100)
+          slices.push({ heat: cand.lot.heat_number || cand.heatKey, qty: take })
+          remaining = Math.round((remaining - take) * 100) / 100
+        }
+        if (slices.length === 1 && remaining <= 0) {
+          const singleHeat = slices[0].heat
+          const lotInfo = resolveStockLotCertInfo(singleHeat, masterStock, dbMtcs)
+          out.push({
+            ...baseItem,
+            heat_number: singleHeat,
+            certificate_number: lotInfo.certRef || baseItem.certificate_number,
+            make: baseItem.make || lotInfo.make,
+            country_of_origin: baseItem.country_of_origin || lotInfo.countryOfOrigin,
+          })
+          continue
+        }
+        if (slices.length >= 2) {
+          if (remaining > 0) {
+            slices.push({ heat: '', qty: remaining })
+          }
+          slices.forEach((s, idx) => out.push(makeSliceRow(idx, s.qty, qtyNeeded, s.heat)))
+          continue
+        }
+      }
+    }
+
+    out.push(baseItem)
+  }
+
+  return normalizeSplitQtyLabels(out)
 }
 
 export function isLocalPurchaseItem(item?: {
@@ -325,7 +582,7 @@ export function extractNormalizedSize(text?: string | null): string | null {
   t = t.replace(/\(QTY-\d+\)|\bQTY[-\s]*\d+\b|\(\d+NOS\)/g, ' ')
   t = t.replace(/\bDN\s*(\d+)\b/g, (_m, dn) => ` ${STOCK_CHECK_DN_TO_INCH[dn] || dn}IN `)
 
-  const twoDim = t.match(/(\d+(?:\.\d+)?)\s*(?:["\u201d']|''|IN(?:CH)?)?\s*[X\u00d7]\s*(\d+(?:\.\d+)?)\s*(?:["\u201d']|''|IN(?:CH)?)?/)
+  const twoDim = t.match(/(\d+(?:\.\d+)?)\s*(?:["\u201d']|''|IN(?:CH)?)?\s*[X*\u00d7]\s*(\d+(?:\.\d+)?)\s*(?:["\u201d']|''|IN(?:CH)?)?/)
   if (twoDim) {
     const a = normalizeSpecSizeToken(twoDim[1])
     const b = normalizeSpecSizeToken(twoDim[2])

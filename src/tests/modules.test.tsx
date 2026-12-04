@@ -2611,4 +2611,170 @@ describe('All 22 UI Modules, Auth Shell & Interactive Modals', () => {
     expect(qtyInputs.map(inp => inp.value)).toEqual(['14 OF 64', '35 OF 64', '15 OF 64'])
     unmountWs()
   })
+
+  it('auto-splits 4 pcs multi-heat stock (1 + 3) with Excel Cert #, provides Cancel button in PO tab, and keeps non-machined local PO items unflagged', async () => {
+    db.resetToDefault()
+    const item = db.addItem({
+      item_code: 'RT15080WP6-STOCK',
+      item_description: 'REDUCING TEE 6"X3", WPL6',
+      material_grade: 'A420 WPL6',
+      specification: 'ASME B16.9',
+      size: '6"X3"',
+      uom: 'PCS',
+      unit_price_aed: 200,
+      is_active: true,
+    }, 'admin@msgoilfield.ae').item!
+
+    db.addStockLot({
+      item_id: item.id,
+      heat_number: '65N11M052',
+      yom: 2023,
+      quantity: 1,
+      purchase_type: 'regular',
+      supplier_name: 'BENKAN THAILAND',
+      warehouse_location: 'LN-EB1',
+      mtc_ref: 'T202311820106',
+      userEmail: 'admin@msgoilfield.ae',
+    })
+    db.addStockLot({
+      item_id: item.id,
+      heat_number: '65N11M052-1',
+      yom: 2023,
+      quantity: 3,
+      purchase_type: 'regular',
+      supplier_name: 'BENKAN THAILAND',
+      warehouse_location: 'LN-EB1',
+      mtc_ref: 'T202311820106',
+      userEmail: 'admin@msgoilfield.ae',
+    })
+
+    const mhOrder = db.createSalesOrder({
+      customer_name: 'STEELMARK MIDEAST W.L.L',
+      po_number: 'PO-MH-17',
+      so_number: 'SO-MH-17',
+      required_delivery_date: '2026-12-20',
+      items: [
+        {
+          item_code: 'RT15080WP6-STOCK',
+          item_description: 'REDUCING TEE 6"X3", WPL6',
+          heat_number: '65N11M052',
+          required_qty: 4,
+          client_po_item_no: '17',
+          unit_price: 200,
+          uom: 'PCS',
+          supplier_name: 'STOCK',
+        },
+      ],
+      userEmail: 'admin@msgoilfield.ae',
+    }).order!
+    db.setActiveOrderId(mhOrder.id)
+
+    const { unmount: unmountPortal } = render(<TechnicalSourcingPortal />)
+    await waitFor(() => {
+      const qtyInputs = screen.getAllByLabelText('Quantity for item 17') as HTMLInputElement[]
+      expect(qtyInputs).toHaveLength(2)
+      expect(qtyInputs.map(i => i.value)).toEqual(['1 OF 4', '3 OF 4'])
+    })
+
+    // Both split rows automatically receive the Excel certificate number T202311820106
+    expect(screen.getAllByDisplayValue('T202311820106')).toHaveLength(2)
+
+    fireEvent.click(screen.getByRole('button', { name: /Apply Stock Items/i }))
+    expect(db.getAvailableStockQtyForHeat('65N11M052')).toBe(0)
+    expect(db.getAvailableStockQtyForHeat('65N11M052-1')).toBe(0)
+    unmountPortal()
+
+    // InPagePurchaseOrderTab Cancel button & non-machined local PO check
+    const onBackMock = vi.fn()
+    let appliedLocalItems: any[] = []
+    const wsNonMachined: SourcingWorksheetData = {
+      id: 'WS-NON-MACHINED',
+      client: 'STEELMARK MIDEAST W.L.L',
+      po_number: 'PO-8969',
+      msg_ref: 'MSG-1126-2259',
+      order_date: '2026-12-02',
+      currency: 'AED',
+      items: [
+        {
+          id: 'ROW-14-STK',
+          sl_no: 14,
+          client_po_item_no: '14',
+          item_code: 'SO150150RFA105MFF-STOCK',
+          description: 'FLANGE 6", 150#, SLIP ON RF, A105N, ASME B16.5',
+          qty: '14 OF 24',
+          split_qty: '14 OF 24',
+          total_qty: 24,
+          uom: 'PCS',
+          heat_number: '23/39697',
+          certificate_number: '',
+          make: 'MELESI',
+          remarks: 'Stock',
+          supplier_name: 'STOCK',
+          supplier_po_number: '',
+          hs_code: '73079100',
+          country_of_origin: 'Italy',
+          unit_price: 100,
+          total_price: 1400,
+          unit_weight_kg: 8,
+          total_net_weight_kg: 112,
+          total_gross_weight_kg: 128.8,
+          package_no: 'PKG # 1',
+          is_local: false,
+          is_machined: false,
+        },
+        {
+          id: 'ROW-15-LOC',
+          sl_no: 15,
+          client_po_item_no: '14',
+          item_code: 'LSO150150RF',
+          description: 'FLANGE 6", 150#, SLIP ON RF, A105N, ASME B16.5',
+          qty: '10 OF 24',
+          split_qty: '10 OF 24',
+          total_qty: 24,
+          uom: 'PCS',
+          heat_number: '',
+          certificate_number: '',
+          make: '',
+          remarks: '',
+          supplier_name: '',
+          supplier_po_number: '',
+          hs_code: '73079100',
+          country_of_origin: 'UAE',
+          unit_price: 100,
+          total_price: 1000,
+          unit_weight_kg: 8,
+          total_net_weight_kg: 80,
+          total_gross_weight_kg: 92,
+          package_no: 'PKG # 1',
+          l_code: 'L-14',
+          is_local: true,
+          purchase_type: 'local_purchase',
+          is_machined: false,
+        },
+      ],
+      saved_at: '2026-12-02',
+    }
+
+    const { unmount: unmountPo } = render(
+      <InPagePurchaseOrderTab
+        worksheetData={wsNonMachined}
+        selectedItemIds={new Set(['ROW-15-LOC'])}
+        onApply={updated => {
+          appliedLocalItems = updated
+        }}
+        onBack={onBackMock}
+        showToast={() => {}}
+      />
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: /^Cancel$/i }))
+    expect(onBackMock).toHaveBeenCalledTimes(1)
+
+    fireEvent.click(screen.getByRole('button', { name: /Apply to Worksheet/i }))
+    const localResult = appliedLocalItems.find(it => it.id === 'ROW-15-LOC')
+    expect(localResult).toBeDefined()
+    expect(localResult.is_machined).toBe(false)
+    expect(localResult.po_ordered_qty).toBe(10)
+    unmountPo()
+  })
 })

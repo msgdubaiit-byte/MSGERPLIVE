@@ -524,11 +524,12 @@ export function parseExcelBuffer(data: Uint8Array | ArrayBuffer): {
             selectedMtcId = matchByRef.id || ''
           } else {
             mtcMatchStatus = 'multiple_found'
-            selectedMtcRef = ''
+            selectedMtcRef = r.certificate_number || ''
             selectedMtcId = ''
           }
         } else {
           mtcMatchStatus = 'missing'
+          selectedMtcRef = r.certificate_number || ''
         }
 
         rows.push({
@@ -565,6 +566,7 @@ export function parseExcelBuffer(data: Uint8Array | ArrayBuffer): {
 
       // Explicit columns if present
       const explicitHeat = getRowValue(row, ['Heat Number', 'HeatNumber', 'heat_number', 'Heat No', 'Heat#'])
+      const explicitCert = getRowValue(row, ['Certificate No', 'Certificate Number', 'Cert No', 'Cert #', 'MTC Certificate', 'MTC Ref', 'MTC No', 'Certificate', 'certificate_number'])
       const explicitYom = getRowValue(row, ['YOM', 'Year of Manufacturing', 'yom', 'Year'])
       const explicitSupplier = getRowValue(row, ['Supplier', 'Make', 'make', 'Manufacturer'])
       const explicitLocation = getRowValue(row, ['Warehouse Location', 'Location', 'location', 'Bay', 'LN'])
@@ -574,6 +576,7 @@ export function parseExcelBuffer(data: Uint8Array | ArrayBuffer): {
       let itemCode = String(rawItemName || '').trim().toUpperCase()
       let description = rawDescription
       let heatNumber = explicitHeat ? String(explicitHeat).trim() : ''
+      const certNumber = explicitCert ? String(explicitCert).trim() : ''
       let yom = explicitYom ? Number(explicitYom) : 2024
       let supplier = explicitSupplier ? String(explicitSupplier).trim() : 'WMASS GERMANY'
       let location = explicitLocation ? String(explicitLocation).trim() : 'LN-EB1'
@@ -622,17 +625,26 @@ export function parseExcelBuffer(data: Uint8Array | ArrayBuffer): {
       // Auto-match MTC certificates by Heat Number and Item Code
       const candidateMTCs = matchCertificatesForHeat(heatNumber, itemCode)
       let mtcMatchStatus: 'auto_matched' | 'multiple_found' | 'missing' = 'missing'
-      let selectedMtcRef = ''
+      let selectedMtcRef = certNumber
       let selectedMtcId = ''
 
       if (candidateMTCs.length === 1) {
         mtcMatchStatus = 'auto_matched'
-        selectedMtcRef = candidateMTCs[0].certificate_reference
+        selectedMtcRef = candidateMTCs[0].certificate_reference || certNumber
         selectedMtcId = candidateMTCs[0].id
       } else if (candidateMTCs.length > 1) {
-        mtcMatchStatus = 'multiple_found'
-        selectedMtcRef = ''
-        selectedMtcId = ''
+        const matchByRef = certNumber
+          ? candidateMTCs.find((c: any) => String(c?.certificate_reference || '').trim().toUpperCase() === certNumber.toUpperCase())
+          : null
+        if (matchByRef) {
+          mtcMatchStatus = 'auto_matched'
+          selectedMtcRef = matchByRef.certificate_reference
+          selectedMtcId = matchByRef.id
+        } else {
+          mtcMatchStatus = 'multiple_found'
+          selectedMtcRef = certNumber
+          selectedMtcId = ''
+        }
       } else {
         mtcMatchStatus = 'missing'
       }
@@ -645,6 +657,7 @@ export function parseExcelBuffer(data: Uint8Array | ArrayBuffer): {
         description: description,
         raw_description: rawDescription,
         heat_number: heatNumber,
+        certificate_number: certNumber,
         is_extracted_heat: isExtracted,
         yom: yom,
         quantity: qtyVal,
